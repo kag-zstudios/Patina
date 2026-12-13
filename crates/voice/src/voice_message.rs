@@ -1,4 +1,4 @@
-//! Voice messages (Rencord's VoiceMessages): recording from the chosen microphone,
+//! Voice messages (the VoiceMessages plugin): recording from the chosen microphone,
 //! sound converted to 48 kHz mono, and the Ogg Opus file Discord's mobile client sends.
 //!
 //! The recorder runs its own capture stream on its own thread, apart from any call.
@@ -43,7 +43,7 @@ impl Recorder {
         });
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
-            .name("rustcord-voice-message".into())
+            .name("patina-voice-message".into())
             .spawn(move || {
                 if let (Err(e), Ok(mut slot)) = (record(&worker), worker.error.lock()) {
                     *slot = Some(e.to_string());
@@ -261,7 +261,7 @@ pub fn encode_ogg_opus(pcm: &[f32]) -> Result<Vec<u8>, String> {
     head.extend_from_slice(&0i16.to_le_bytes());
     head.push(0);
     ogg.page(&[head], 0, 0x02);
-    let vendor = b"RustCord";
+    let vendor = b"Patina";
     let mut tags = b"OpusTags".to_vec();
     tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
     tags.extend_from_slice(vendor);

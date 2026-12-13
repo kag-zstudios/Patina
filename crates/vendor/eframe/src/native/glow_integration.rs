@@ -69,22 +69,22 @@ struct GlowWinitRunning<'app> {
     // NOTE: one painter shared by all viewports.
     painter: Rc<RefCell<egui_glow::Painter>>,
 
-    /// RustCord: what each viewport last presented (see [`OnScreen`]).
+    /// Patina: what each viewport last presented (see [`OnScreen`]).
     on_screen: ViewportIdMap<OnScreen>,
 
-    /// RustCord: when each viewport's last frame started, and whether it was drawn.
+    /// Patina: when each viewport's last frame started, and whether it was drawn.
     frame_started: ViewportIdMap<(Instant, bool)>,
 
-    /// RustCord: the display's frame interval, and when it was looked up.
+    /// Patina: the display's frame interval, and when it was looked up.
     display: Option<(Instant, std::time::Duration)>,
 }
 
-/// RustCord: the refresh rate (Hz) undrawn frames are paced to; 0, the
+/// Patina: the refresh rate (Hz) undrawn frames are paced to; 0, the
 /// default, uses the window's monitor's. A test aid: a test window on a 60 Hz
 /// screen can stand in for one on a faster screen.
 pub static DISPLAY_HZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// RustCord: the last frame a viewport presented. A new frame that would look
+/// Patina: the last frame a viewport presented. A new frame that would look
 /// exactly the same (same shapes, no texture changes, same window) is not
 /// tessellated, drawn or presented again: moving the pointer over things that
 /// don't react to it, and the raw mouse motion egui wakes up for, would
@@ -95,7 +95,7 @@ struct OnScreen {
     at: Instant,
 }
 
-/// RustCord: what decides a frame's pixels besides its shapes.
+/// Patina: what decides a frame's pixels besides its shapes.
 #[derive(PartialEq)]
 struct Look {
     size: [u32; 2],
@@ -511,7 +511,7 @@ impl<'app> WinitApp for GlowWinitApp<'app> {
                     .focused_viewport
                     .and_then(|viewport| glutin.viewports.get_mut(&viewport))
                 {
-                    // RustCord: raw motion is passed on but wakes no frame. It
+                    // Patina: raw motion is passed on but wakes no frame. It
                     // comes for every move of the mouse anywhere on screen while
                     // the window has focus, and nothing on screen depends on it;
                     // over the window, the pointer's own moves wake frames.
@@ -579,7 +579,7 @@ impl<'app> GlowWinitRunning<'app> {
             return Ok(EventResult::Wait);
         };
 
-        // RustCord: a drawn frame waits for the display when it is presented;
+        // Patina: a drawn frame waits for the display when it is presented;
         // one that wasn't drawn doesn't, so the frame after it waits here.
         // Otherwise the pointer's every move (500 or 1000 a second) would run
         // the UI, where the display only shows a new frame every few ms.
@@ -736,7 +736,7 @@ impl<'app> GlowWinitRunning<'app> {
 
         egui_winit.handle_platform_output(&window, platform_output);
 
-        // RustCord: a frame that looks like the one on screen is not drawn again.
+        // Patina: a frame that looks like the one on screen is not drawn again.
         let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
         let look = Look {
             size: screen_size_in_pixels,
@@ -865,7 +865,7 @@ impl<'app> GlowWinitRunning<'app> {
         }
     }
 
-    /// RustCord: how often the display under the viewport shows a new frame
+    /// Patina: how often the display under the viewport shows a new frame
     /// (looked up again every few seconds: the window may have moved).
     fn frame_interval(&mut self, viewport_id: ViewportId) -> std::time::Duration {
         let now = Instant::now();
@@ -914,7 +914,7 @@ impl<'app> GlowWinitRunning<'app> {
         // See: https://github.com/emilk/egui/issues/903
         let mut repaint_asap = false;
 
-        // RustCord: anything but input (a resize, a move, focus, the theme...)
+        // Patina: anything but input (a resize, a move, focus, the theme...)
         // may change what the window shows without changing egui's shapes.
         use winit::event::WindowEvent as E;
         if !matches!(

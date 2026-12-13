@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
+
+PackageIdentifier: Patina.Patina
+PackageVersion: $version
+PackageLocale: en-US
+Publisher: Patina
+PublisherUrl: https://github.com/kag-zstudios/Patina
+PublisherSupportUrl: https://github.com/kag-zstudios/Patina/issues
+Author: VRonGitHub
+PackageName: Patina
+PackageUrl: https://github.com/kag-zstudios/Patina
+License: PolyForm Noncommercial 1.0.0
+LicenseUrl: https://github.com/kag-zstudios/Patina/blob/main/LICENSE
+Copyright: Copyright (c) 2026 VRonGitHub
+ShortDescription: A lightweight, native Discord client written in Rust.
+Description: |-
+  Patina is a native Discord client written in Rust, with no Electron: one small program that looks and feels like Discord, with chat, voice calls, Go Live, Rich Presence and plugins.
+  Patina is unofficial and not made or endorsed by Discord. Third-party clients are against Discord's Terms of Service and could get your account flagged. Use it at your own risk.
+Moniker: patina
+Tags:
+- chat
+- discord
+- discord-client
+- native
+- rust
+- voice-chat
+ReleaseNotesUrl: https://github.com/kag-zstudios/Patina/releases/tag/v$version
+ManifestType: defaultLocale
+ManifestVersion: 1.28.0

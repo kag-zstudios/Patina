@@ -201,7 +201,7 @@ mod tests {
     use super::*;
 
     fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("rustcord-archive-test-{}-{name}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("patina-archive-test-{}-{name}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         path
     }
@@ -217,10 +217,10 @@ mod tests {
         let program: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
         let small = b"uninstaller".to_vec();
         let mut setup = b"MZ the installer program itself".to_vec();
-        append(&mut setup, &[("rustcord.exe", &program), ("rustcord-uninstall.exe", &small)]).unwrap();
+        append(&mut setup, &[("patina.exe", &program), ("patina-uninstall.exe", &small)]).unwrap();
         let path = temp_file("ok.exe", &setup);
         let list = entries(&path).unwrap();
-        assert_eq!(list.iter().map(|e| (e.name.as_str(), e.size)).collect::<Vec<_>>(), [("rustcord.exe", 300_000), ("rustcord-uninstall.exe", 11)]);
+        assert_eq!(list.iter().map(|e| (e.name.as_str(), e.size)).collect::<Vec<_>>(), [("patina.exe", 300_000), ("patina-uninstall.exe", 11)]);
         assert_eq!(read_all(&path, &list[0]).unwrap(), program);
         assert_eq!(read_all(&path, &list[1]).unwrap(), small);
         // Something added after the archive (a code signature) doesn't hide it.
@@ -233,7 +233,7 @@ mod tests {
         // A changed byte in the packed data is caught (by the checksum or by
         // the decompressor), and so is a cut-off file.
         let mut broken = setup.clone();
-        let at = list[0].header_at as usize + 30 + "rustcord.exe".len() + 100;
+        let at = list[0].header_at as usize + 30 + "patina.exe".len() + 100;
         broken[at] ^= 0x40;
         let broken_path = temp_file("broken.exe", &broken);
         assert!(read_all(&broken_path, &list[0]).is_err());

@@ -5185,6 +5185,73 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
+name = "patina"
+version = "0.4.48"
+dependencies = [
+ "ab_glyph",
+ "arboard",
+ "base64 0.22.1",
+ "bytemuck",
+ "chrono",
+ "directories",
+ "discord",
+ "ed25519-dalek",
+ "eframe",
+ "egui_extras",
+ "embed-resource",
+ "env_logger",
+ "flate2",
+ "gif",
+ "gtk",
+ "iana-time-zone",
+ "image",
+ "keyring",
+ "ksni",
+ "libc",
+ "libmimalloc-sys",
+ "log",
+ "lz4_flex",
+ "memmap2",
+ "mimalloc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "plugins",
+ "rand 0.8.8",
+ "raw-window-handle",
+ "reqwest",
+ "rfd",
+ "rodio",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thumbhash",
+ "tiny-skia",
+ "tokio",
+ "ttf-parser",
+ "url",
+ "voice",
+ "windows 0.58.0",
+ "windows-core 0.58.0",
+ "windows-sys 0.59.0",
+ "winit",
+ "wry",
+]
+
+[[package]]
+name = "patina-setup"
+version = "0.4.48"
+dependencies = [
+ "ed25519-dalek",
+ "embed-resource",
+ "flate2",
+ "getrandom 0.2.17",
+ "sha2",
+ "windows 0.58.0",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "pbkdf2"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5370,6 +5437,19 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "plugins"
+version = "0.4.48"
+dependencies = [
+ "chrono",
+ "discord",
+ "log",
+ "regex",
+ "serde",
+ "serde_json",
+ "url",
+]
 
 [[package]]
 name = "png"
@@ -5903,19 +5983,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
-name = "rencord"
-version = "0.4.48"
-dependencies = [
- "chrono",
- "discord",
- "log",
- "regex",
- "serde",
- "serde_json",
- "url",
-]
-
-[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6081,73 +6148,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
-]
-
-[[package]]
-name = "rustcord"
-version = "0.4.48"
-dependencies = [
- "ab_glyph",
- "arboard",
- "base64 0.22.1",
- "bytemuck",
- "chrono",
- "directories",
- "discord",
- "ed25519-dalek",
- "eframe",
- "egui_extras",
- "embed-resource",
- "env_logger",
- "flate2",
- "gif",
- "gtk",
- "iana-time-zone",
- "image",
- "keyring",
- "ksni",
- "libc",
- "libmimalloc-sys",
- "log",
- "lz4_flex",
- "memmap2",
- "mimalloc",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "rand 0.8.8",
- "raw-window-handle",
- "rencord",
- "reqwest",
- "rfd",
- "rodio",
- "serde",
- "serde_json",
- "sha2",
- "thumbhash",
- "tiny-skia",
- "tokio",
- "ttf-parser",
- "url",
- "voice",
- "windows 0.58.0",
- "windows-core 0.58.0",
- "windows-sys 0.59.0",
- "winit",
- "wry",
-]
-
-[[package]]
-name = "rustcord-setup"
-version = "0.4.48"
-dependencies = [
- "ed25519-dalek",
- "embed-resource",
- "flate2",
- "getrandom 0.2.17",
- "sha2",
- "windows 0.58.0",
- "windows-sys 0.59.0",
 ]
 
 [[package]]

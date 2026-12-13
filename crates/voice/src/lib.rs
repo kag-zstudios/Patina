@@ -1,9 +1,9 @@
-// RustCord voice: a Discord voice client adapted from Serein
+// Patina voice: a Discord voice client adapted from Serein
 // (https://github.com/ViceVerse-cz/Serein, commit a0e72cc, `crates/discord-voice` and the
 // call glue in `apps/desktop/src/voice.rs`, `screen.rs`, `watch.rs`).
-// Copyright (c) 2026 Serein contributors. Licensed under MIT OR Apache-2.0; RustCord's
+// Copyright (c) 2026 Serein contributors. Licensed under MIT OR Apache-2.0; Patina's
 // modifications are under the same terms. See crates/voice/NOTICE.md.
-//! Discord voice and Go Live for RustCord.
+//! Discord voice and Go Live for Patina.
 //!
 //! The main gateway (opcode 4, `VOICE_STATE_UPDATE`, `VOICE_SERVER_UPDATE`, and for Go Live
 //! opcodes 18/19/20 with `STREAM_CREATE`/`STREAM_SERVER_UPDATE`/`STREAM_DELETE`) stays with the
@@ -377,7 +377,7 @@ impl VoiceHandle {
         rt.spawn(async move {
             let result = match url {
                 Ok(url) if media_shared.failure.get().is_none() => {
-                    timer::isolated("rustcord-voice", move || async move {
+                    timer::isolated("patina-voice", move || async move {
                         let connected = std::cell::Cell::new(false);
                         // Stop promptly even while connecting or resuming.
                         let mut stop = control_receive.clone();
@@ -742,15 +742,15 @@ pub fn screen_sources() -> Result<Vec<ScreenSource>, String> {
 }
 
 /// The other applications playing sound now, by name, for choosing which of them a share's
-/// sound includes. RustCord's own sound (the call) is never listed, nor shared. Blocking, a
+/// sound includes. Patina's own sound (the call) is never listed, nor shared. Blocking, a
 /// few ms (up to 3 s when the sound server doesn't answer): call it off the UI thread. Linux
-/// only; elsewhere empty, and a share's sound is every application's but RustCord's.
+/// only; elsewhere empty, and a share's sound is every application's but Patina's.
 pub fn stream_audio_apps() -> Vec<String> {
     screen::audio_apps()
 }
 
 /// Share only these applications' sound, by the names [`stream_audio_apps`] gives (`None`:
-/// every application but RustCord, also those that start playing later). A running share
+/// every application but Patina, also those that start playing later). A running share
 /// follows at once, and later ones use it until it is changed. Linux only.
 pub fn set_stream_audio_apps(apps: Option<Vec<String>>) {
     screen::set_audio_apps(apps);
@@ -968,7 +968,7 @@ impl StreamHandle {
     pub fn change(&self, source: ScreenSource, quality: StreamQuality, with_audio: bool) {
         let inner = self.inner.clone();
         let spawned = std::thread::Builder::new()
-            .name("rustcord-share-change".into())
+            .name("patina-share-change".into())
             .spawn(move || {
                 let error = inner.change(&source, quality, with_audio).err();
                 inner.events.emit(StreamEvent::Changed {
@@ -1047,8 +1047,8 @@ impl VoiceHandle {
     /// Go Live: capture `source`, encode H.264 (Media Foundation hardware encoder on Windows,
     /// NVENC or VA-API through GStreamer on Linux, OpenH264 as the fallback) and send it on a
     /// second voice connection that shares this call's DAVE identity. `with_audio` also sends
-    /// what this computer plays, except RustCord itself (process loopback: Windows build
-    /// 20348+ leaves out RustCord's process tree, Windows 10 from version 2004 captures every
+    /// what this computer plays, except Patina itself (process loopback: Windows build
+    /// 20348+ leaves out Patina's process tree, Windows 10 from version 2004 captures every
     /// other application and mixes them; on older Windows the share continues without audio;
     /// Linux captures every other application through PulseAudio or PipeWire and mixes them).
     /// A Linux portal source captures what [`ScreenSource::pick`] approved, or opens the
@@ -1110,7 +1110,7 @@ impl VoiceHandle {
                     token: Zeroizing::new(cfg.token),
                 };
                 let emitter = events.clone();
-                timer::isolated("rustcord-stream", move || async move {
+                timer::isolated("patina-stream", move || async move {
                     let connected = AtomicBool::new(false);
                     stream::run_stream(
                         credentials,
@@ -1196,7 +1196,7 @@ impl VoiceHandle {
                     token: Zeroizing::new(cfg.token),
                 };
                 let emitter = events.clone();
-                timer::isolated("rustcord-watch", move || async move {
+                timer::isolated("patina-watch", move || async move {
                     let connected = AtomicBool::new(false);
                     stream::run_stream(
                         credentials,

@@ -5,8 +5,21 @@ what is not, and the exact steps to rebuild and reinstall on this PC. Written so
 another agent (or person) can pick this up without re-reading the whole day.
 
 Repo: https://github.com/VRonGitHub/RustCord (upstream remote, HTTPS)
-Fork: git@github.com:kag-zstudios/RustCord.git (origin, SSH; key
+Fork: git@github.com:kag-zstudios/Patina.git (origin, SSH; key
 `id_ed25519_kag_zstudios`, wired in `~/.ssh/config` for github.com)
+
+## Renamed: RustCord → Patina (2026-12-13)
+
+This fork is now **Patina** (repo `kag-zstudios/Patina`), maintained apart from
+upstream RustCord. The app is `apps/patina` (`patina.exe`, `PatinaSetup-<v>.exe`);
+the plugin system lost its own name: the crate is `crates/plugins` and the UI says
+"Plugins". Kept on purpose, for compatibility:
+
+- the OS credential store entries keep the old names (service `RustCord`, plugin
+  secrets `rencord:<plugin>:<key>`), so saved logins and plugin keys are found;
+- on first start Patina copies `%APPDATA%\RustCord\RustCord\config` into its own
+  config folder (`rencord.json` becomes `plugins.json`); RustCord's is left alone;
+- LICENSE keeps RustCord's Required Notice verbatim (PolyForm Noncommercial).
 
 ## The branch
 
@@ -14,7 +27,7 @@ Fork: git@github.com:kag-zstudios/RustCord.git (origin, SSH; key
   of upstream main, clean tree.
 - `upstream/main` (`f77a6f9`, "README: install commands in copyable blocks… (#365)")
   is this branch's base.
-- **This branch is not pushed anywhere.** Push it before handing it over.
+- `dev` is pushed to `origin/main` (kag-zstudios/Patina); the other branches were deleted.
 - merge7 (the detailed history this branch was built from) stays local on this
   worktree; don't push it unless asked.
 - Other checkouts on this PC: `Z:\RustCord` (main checkout, on `rencord-plugins`
@@ -51,7 +64,7 @@ Also on the branch: a test fix for VolumeBooster's mixer expectation
 
 **Not proven:** a real fresh login surviving. Saved-login runs on this build
 are stable. Per #153's guidance: one secondary account that can be lost, log
-in **once**, no retries, attach that try's `rustcord.log`.
+in **once**, no retries, attach that try's `patina.log`.
 
 If a fresh login is still ended, the remaining known differences, in suspicion
 order:
@@ -71,8 +84,8 @@ order:
 
 ### 2. Rencord plugins (~115)
 
-`crates/rencord/src/plugins/` — the plugin registry and its plugins, off by
-default, settings in `%APPDATA%` (`rencord.json`). Built through the `batch1-*`
+`crates/plugins/src/plugins/` — the plugin registry and its plugins, off by
+default, settings in `%APPDATA%` (`plugins.json`). Built through the `batch1-*`
 … `batch6-plugins` branches, merged via `merge6` into `rencord-plugins`, then
 into merge7 (twice: `f700cc2` and `02a61d9`). Names (from the plugins folder):
 
@@ -214,17 +227,17 @@ returns `(Response, Option<usize>)`).
 
 ## State of this PC (as of 2026-12-12 ~20:15 local)
 
-- **Installed**: `%LOCALAPPDATA%\Programs\RustCord\rustcord.exe` — byte-identical
-  to `target\release\rustcord.exe` of this worktree (SHA256 checked), built
+- **Installed**: `%LOCALAPPDATA%\Programs\Patina\patina.exe` — byte-identical
+  to `target\release\patina.exe` of this worktree (SHA256 checked), built
   from this branch's tip. Start Menu shortcut, desktop shortcut, "Installed
   apps" entry, uninstaller — all in place. The app was running with a saved
   login, stable, log showing `client: uuid …`.
-- **Data kept**: `%APPDATA%\RustCord\RustCord\config` (accounts, prefs,
-  `rencord.json`, logs) survived the reinstall untouched. A backup of it was
+- **Data kept**: `%APPDATA%\Patina\Patina\config` (accounts, prefs,
+  `plugins.json`, logs) survived the reinstall untouched. A backup of it was
   taken at `%TEMP%\opencode\rustcord-appdata-backup` (disposable).
-- **Installer**: `dist\RustCordSetup-0.4.48.exe`, SHA256
+- **Installer**: `dist\PatinaSetup-0.4.48.exe`, SHA256
   `ef5869dcd2c9a3ff7642bcde288a6376ffb511d3e6b4b54cafaade5d5b109f12`. Unsigned
-  (no update key at `~\.rustcord-release\update-key` on this PC): fine to run by
+  (no update key at `~\.patina-release\update-key` on this PC): fine to run by
   hand; installed copies only auto-update to *signed* installers.
 - **Registry**: no `registry-url.local` here, so builds say "Registry: none".
 - **Toolchain**: NASM (`%LOCALAPPDATA%\bin\NASM`), LLVM libclang
@@ -237,20 +250,20 @@ returns `(Response, Option<usize>)`).
 # from Z:\RustCord-wt\merge7
 cargo test --workspace          # was green at 2a8464e for discord (70/70) and
                                 # voice; rerun the full workspace before a release
-cmd /c build-installer.cmd      # → dist\RustCordSetup-0.4.48.exe (+ .sha256)
+cmd /c build-installer.cmd      # → dist\PatinaSetup-0.4.48.exe (+ .sha256)
 
 # reinstall keeping the user's data (settings, saved logins):
-%LOCALAPPDATA%\Programs\RustCord\rustcord-uninstall.exe /S
+%LOCALAPPDATA%\Programs\Patina\patina-uninstall.exe /S
 #   (closes a running RustCord first; removal finishes a moment after it returns —
 #    wait until the folder's exe is gone; --delete-data would also wipe the data
 #    and log every saved account out at Discord)
-dist\RustCordSetup-0.4.48.exe /S --no-launch
+dist\PatinaSetup-0.4.48.exe /S --no-launch
 #   (interactive alternative: double-click the setup exe)
 ```
 
 To check after installing: one account that can be lost, log in **once**, no
 retries; then read
-`%APPDATA%\RustCord\RustCord\config\rustcord.log` — it starts with the client
+`%APPDATA%\Patina\Patina\config\patina.log` — it starts with the client
 profile lines (`client: uuid <uuid>`), and a killed login shows as 4003/401/4004
 right after READY.
 

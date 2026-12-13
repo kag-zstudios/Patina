@@ -1,9 +1,9 @@
 // Adapted from Serein (https://github.com/ViceVerse-cz/Serein) at commit 5835bac,
 // file `crates/discord-voice/src/screen/gstreamer.rs`.
-// Copyright (c) 2026 Serein contributors. Licensed under MIT OR Apache-2.0; RustCord's
+// Copyright (c) 2026 Serein contributors. Licensed under MIT OR Apache-2.0; Patina's
 // modifications are under the same terms. See crates/voice/NOTICE.md.
 //
-// RustCord changes: RustCord's 5 s keyframe interval; a preview at most 1280 wide and 15
+// Patina changes: Patina's 5 s keyframe interval; a preview at most 1280 wide and 15
 // pictures a second, delivered as RGBA; the software encoder receives I420 from GStreamer
 // instead of BGRA; GStreamer older than 1.22 (no `videoconvertscale`) scales, then converts;
 // stream statistics name the encoder.
@@ -601,7 +601,7 @@ mod tests {
         pub struct CycleClock;
         #[glib::object_subclass]
         impl ObjectSubclass for CycleClock {
-            const NAME: &'static str = "RustCordTestCycleClock";
+            const NAME: &'static str = "PatinaTestCycleClock";
             type Type = super::CycleClock;
             type ParentType = gst::SystemClock;
         }
@@ -621,7 +621,7 @@ mod tests {
         pub struct ClockSource;
         #[glib::object_subclass]
         impl ObjectSubclass for ClockSource {
-            const NAME: &'static str = "RustCordTestClockSource";
+            const NAME: &'static str = "PatinaTestClockSource";
             type Type = super::ClockSource;
             type ParentType = gst::Bin;
         }

@@ -1,5 +1,5 @@
-# Builds RustCord for macOS on GitHub's machines: an Apple Silicon and an Intel
-# build, joined into one RustCord.app in a .dmg. Every run starts the app on a
+# Builds Patina for macOS on GitHub's machines: an Apple Silicon and an Intel
+# build, joined into one Patina.app in a .dmg. Every run starts the app on a
 # Mac and keeps screenshots of it; every push gets the .dmg under the run's
 # "Artifacts". A version tag (v1.2.3) also attaches it to that version's draft
 # release, next to the Windows installer; the release is published once
@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 env:
-  # The oldest macOS RustCord runs on, for Rust and the bundled C libraries alike.
+  # The oldest macOS Patina runs on, for Rust and the bundled C libraries alike.
   MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
@@ -56,13 +56,13 @@ jobs:
         # The badge registry's address comes from a repository secret, like
         # registry-url.local on Windows; without it the build has no registry.
         env:
-          RUSTCORD_REGISTRY_URL: ${{ secrets.RUSTCORD_REGISTRY_URL }}
-        run: cargo build --locked --release -p rustcord --target ${{ matrix.target }}
+          PATINA_REGISTRY_URL: ${{ secrets.PATINA_REGISTRY_URL }}
+        run: cargo build --locked --release -p patina --target ${{ matrix.target }}
 
       - uses: actions/upload-artifact@v7
         with:
-          name: rustcord-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/rustcord
+          name: patina-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/patina
           retention-days: 3
 
   test:
@@ -78,7 +78,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Test
-        run: cargo test --locked -p discord -p rencord -p voice -p rustcord
+        run: cargo test --locked -p discord -p plugins -p voice -p patina
 
   package:
     needs: build
@@ -90,10 +90,10 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: rustcord-*
+          pattern: patina-*
 
       - name: Package
-        run: sh packaging/macos/package.sh rustcord-aarch64-apple-darwin/rustcord rustcord-x86_64-apple-darwin/rustcord
+        run: sh packaging/macos/package.sh patina-aarch64-apple-darwin/patina patina-x86_64-apple-darwin/patina
 
       - name: Smoke test
         run: sh packaging/macos/smoke-test.sh
@@ -101,13 +101,13 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: rustcord-macos-smoke-test
+          name: patina-macos-smoke-test
           path: dist/smoke/
           if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v7
         with:
-          name: rustcord-macos-universal
+          name: patina-macos-universal
           path: |
             dist/*.dmg
             dist/*.dmg.sha256
@@ -124,7 +124,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: rustcord-macos-universal
+          name: patina-macos-universal
           path: dist
 
       - name: Attach to the draft release

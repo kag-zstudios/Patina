@@ -94,7 +94,7 @@ pub mod channel_kind {
         matches!(k, GUILD_FORUM | GUILD_MEDIA)
     }
     /// Kinds Discord's channel list shows (Guild Space, lobbies and kinds
-    /// newer than RustCord are left out, as Discord leaves out what it
+    /// newer than Patina are left out, as Discord leaves out what it
     /// doesn't know).
     pub fn is_listed(k: u8) -> bool {
         matches!(
@@ -105,7 +105,7 @@ pub mod channel_kind {
     pub fn is_voice(k: u8) -> bool {
         matches!(k, GUILD_VOICE | GUILD_STAGE_VOICE)
     }
-    /// Channels whose message history RustCord can show.
+    /// Channels whose message history Patina can show.
     pub fn is_text(k: u8) -> bool {
         matches!(k, GUILD_TEXT | DM | GROUP_DM | GUILD_ANNOUNCEMENT) || is_thread(k)
     }
@@ -931,7 +931,7 @@ pub fn emoji_url(id: Id, animated: bool, size: u32) -> String {
     format!("https://cdn.discordapp.com/emojis/{id}.{}?size={size}", if animated { "gif" } else { "png" })
 }
 
-/// How you've chosen to see someone on this computer (Rencord's EditUsers):
+/// How you've chosen to see someone on this computer (the EditUsers plugin):
 /// the name and pictures shown instead of theirs. Never sent anywhere.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
@@ -1578,7 +1578,7 @@ pub struct PastEdit {
     pub timestamp: Option<String>,
 }
 
-/// Client-side state attached to a message. Never sent to Discord; Rencord
+/// Client-side state attached to a message. Never sent to Discord; plugins
 /// plugins write to it and the UI renders it.
 #[derive(Clone, Debug, Default)]
 pub struct LocalMeta {
@@ -1885,7 +1885,7 @@ pub struct AllowedMentions {
     pub replied_user: bool,
 }
 
-/// A message about to be sent. Rencord `before_send` hooks may rewrite it.
+/// A message about to be sent. Plugins' `before_send` hooks may rewrite it.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct OutgoingMessage {
     #[serde(skip)]
@@ -1899,7 +1899,7 @@ pub struct OutgoingMessage {
     pub message_reference: Option<MessageReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_mentions: Option<AllowedMentions>,
-    /// Stickers sent with it (Rencord's StickerPaste), at most three.
+    /// Stickers sent with it (the StickerPaste plugin), at most three.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sticker_ids: Vec<String>,
     #[serde(skip)]

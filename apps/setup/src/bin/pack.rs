@@ -1,23 +1,23 @@
-//! rustcord-pack.exe: a build step, not something to ship. It makes the
-//! installer: a copy of the setup program with the release rustcord.exe and
+//! patina-pack.exe: a build step, not something to ship. It makes the
+//! installer: a copy of the setup program with the release patina.exe and
 //! the uninstaller (from the setup program's folder, target\release)
 //! appended as a ZIP archive, which the setup program unpacks (see
-//! rustcord_setup::archive). Compressed, they take less than half the room.
+//! patina_setup::archive). Compressed, they take less than half the room.
 //! build-installer.cmd runs it:
-//!   rustcord-pack.exe <setup program> <installer to write>
+//!   patina-pack.exe <setup program> <installer to write>
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("RustCord's installer is for Windows.");
+    eprintln!("Patina's installer is for Windows.");
 }
 
 #[cfg(windows)]
 fn main() {
-    use rustcord_setup::{archive, EXE, UNINSTALLER};
+    use patina_setup::{archive, EXE, UNINSTALLER};
     use std::path::{Path, PathBuf};
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let [setup, out] = &args[..] else {
-        eprintln!("usage: rustcord-pack <setup program> <installer to write>");
+        eprintln!("usage: patina-pack <setup program> <installer to write>");
         std::process::exit(2);
     };
     let read = |p: &Path| std::fs::read(p).unwrap_or_else(|e| panic!("can't read {}: {e}", p.display()));

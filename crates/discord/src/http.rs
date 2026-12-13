@@ -1,6 +1,6 @@
 //! Discord REST client with 429 handling.
 //!
-//! Discord's API is reached over a connection shaped like the browser RustCord
+//! Discord's API is reached over a connection shaped like the browser Patina
 //! names (see `client_profile::browser_profile`); everything else goes through
 //! an ordinary client.
 
@@ -446,7 +446,7 @@ fn sends_origin(method: &Method) -> bool {
 
 impl Http {
     pub fn new(token: Option<String>) -> Self {
-        // (The emulation first: it sets the default headers, which RustCord's own replace.)
+        // (The emulation first: it sets the default headers, which Patina's own replace.)
         let client = wreq::Client::builder()
             .emulation(crate::client_profile::browser_profile())
             .default_headers(discord_headers())
@@ -455,7 +455,7 @@ impl Http {
             .build()
             .expect("failed to build HTTP client");
         let plain = reqwest::Client::builder()
-            .user_agent(concat!("RustCord/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("Patina/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(60))
             .redirect(https_only_redirects())
             .build()
@@ -755,7 +755,7 @@ impl Http {
 
     /// The page of messages just after `after` (oldest first in time, newest
     /// first in the answer): `after` 0 is a channel's very first messages
-    /// (Rencord's JumpToTop), then each next page down. Paced like older pages.
+    /// (the JumpToTop plugin), then each next page down. Paced like older pages.
     pub async fn messages_after(&self, channel: Id, after: Id, limit: u8) -> Result<Vec<Message>> {
         let held = ratelimit::history_page().await;
         let path = format!("/channels/{channel}/messages?after={after}&limit={limit}");
@@ -1303,7 +1303,7 @@ impl Http {
         )?)
     }
 
-    /// An edit that also adds files (Rencord's AddAttachments): the new files
+    /// An edit that also adds files (the AddAttachments plugin): the new files
     /// go to Discord's storage first, then the edit names them after the
     /// attachments the message keeps (`attachments`, built by the caller from
     /// the kept ids and the stored entries).
@@ -1468,7 +1468,7 @@ mod tests {
     fn a_file_on_disk_is_sent_whole_with_its_length() {
         use std::io::{Read, Write};
         let data: Vec<u8> = (0..700_000u32).map(|i| (i * 31 % 251) as u8).collect();
-        let path = std::env::temp_dir().join(format!("rustcord-upload-test-{}.bin", std::process::id()));
+        let path = std::env::temp_dir().join(format!("patina-upload-test-{}.bin", std::process::id()));
         std::fs::write(&path, &data).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

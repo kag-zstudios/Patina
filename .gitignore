@@ -15,14 +15,14 @@ node_modules/
 # helper (and what it leaves behind), the icon-font builder's environment.
 /trailer/
 /free-disk-space.cmd
-rustcord.exe.keep
-/apps/rustcord/fonts/discord-icons-src/fontenv/
+patina.exe.keep
+/apps/patina/fonts/discord-icons-src/fontenv/
 
-# gg sans weights RustCord doesn't build in (build.rs lists the ones it does).
-/apps/rustcord/fonts/rrsans/rrsansextrabold*.ttf
-/apps/rustcord/fonts/rrsans/rrsansmediumitalic.ttf
-/apps/rustcord/fonts/rrsans/rrsansmonobold.ttf
-/apps/rustcord/fonts/rrsans/rrsanssemibolditalic.ttf
+# gg sans weights Patina doesn't build in (build.rs lists the ones it does).
+/apps/patina/fonts/rrsans/rrsansextrabold*.ttf
+/apps/patina/fonts/rrsans/rrsansmediumitalic.ttf
+/apps/patina/fonts/rrsans/rrsansmonobold.ttf
+/apps/patina/fonts/rrsans/rrsanssemibolditalic.ttf
 
 # Left over from downloading a crate to vendor it.
 /crates/vendor/*/.cargo-ok

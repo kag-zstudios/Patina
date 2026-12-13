@@ -1,9 +1,9 @@
 // Adapted from Serein (https://github.com/ViceVerse-cz/Serein) at commit a0e72cc,
 // files `crates/discord-voice/src/audio.rs` and `crates/platform/src/audio.rs`.
-// Copyright (c) 2026 Serein contributors. Licensed under MIT OR Apache-2.0; RustCord's
+// Copyright (c) 2026 Serein contributors. Licensed under MIT OR Apache-2.0; Patina's
 // modifications are under the same terms. See crates/voice/NOTICE.md.
 //
-// RustCord changes: the system default devices (followed when they change) or the devices
+// Patina changes: the system default devices (followed when they change) or the devices
 // chosen in settings (`settings.rs`), microphone/speaker volume and RNNoise "Voice
 // Isolation" from those settings, echo cancellation fed with what the speakers played
 // (`echo.rs`), a loopback mic test, no preview, a fixed energy gate for sending, and
@@ -170,7 +170,7 @@ impl Audio {
     ) -> Result<Self, &'static str> {
         let gate = Arc::new(Gate::default());
         let worker_gate = gate.clone();
-        let name = if loopback { "rustcord-mic-test" } else { "rustcord-voice-audio" };
+        let name = if loopback { "patina-mic-test" } else { "patina-voice-audio" };
         let thread = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || worker(&worker_gate, &capture, &playback, loopback, fail))

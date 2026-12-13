@@ -1,6 +1,6 @@
 use std::path::Path;
 
-/// The resources of one program: RustCord's icon, the manifest, and the
+/// The resources of one program: Patina's icon, the manifest, and the
 /// details Windows shows for the file (Properties, Task Manager).
 fn resources(out: &Path, manifest_dir: &Path, bin: &str, description: &str) {
     // (Forward slashes: a backslash is an escape in a .rc string.)
@@ -21,10 +21,10 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
-      VALUE "CompanyName", "RustCord"
+      VALUE "CompanyName", "Patina"
       VALUE "FileDescription", "{description}"
       VALUE "FileVersion", "{version}"
-      VALUE "ProductName", "RustCord"
+      VALUE "ProductName", "Patina"
       VALUE "ProductVersion", "{version}"
     END
   END
@@ -34,7 +34,7 @@ BEGIN
   END
 END
 "#,
-        icon = path(&manifest_dir.join("../rustcord/assets/rustcord.ico")),
+        icon = path(&manifest_dir.join("../patina/assets/patina.ico")),
         manifest = path(&manifest_dir.join("setup.manifest")),
     );
     let file = out.join(format!("{bin}.rc"));
@@ -48,12 +48,12 @@ END
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=setup.manifest");
-    println!("cargo:rerun-if-changed=../rustcord/assets/rustcord.ico");
+    println!("cargo:rerun-if-changed=../patina/assets/patina.ico");
     let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default());
-        resources(&out, &manifest_dir, "rustcord-setup", "RustCord Setup");
-        resources(&out, &manifest_dir, "rustcord-uninstall", "RustCord Uninstaller");
+        resources(&out, &manifest_dir, "patina-setup", "Patina Setup");
+        resources(&out, &manifest_dir, "patina-uninstall", "Patina Uninstaller");
         // Windows looks for a program's DLLs in the program's own folder first. An
         // installer runs from Downloads, where anything may have been saved next
         // to it under a system DLL's name: have the DLLs this program links to

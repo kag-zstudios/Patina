@@ -1,4 +1,4 @@
-// RustCord's own (MIT OR Apache-2.0, like the rest of this crate); the downscaling filter
+// Patina's own (MIT OR Apache-2.0, like the rest of this crate); the downscaling filter
 // follows Serein's `scale_i420_to_rgba` (crates/discord-voice/src/video_receive.rs at
 // a0e72cc). See crates/voice/NOTICE.md.
 //! Decoded 4:2:0 pictures (NV12 from Media Foundation, I420 from OpenH264) to the RGBA the
@@ -85,7 +85,7 @@ pub(crate) fn pool() -> Option<&'static rayon::ThreadPool> {
         }
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
-            .thread_name(|index| format!("rustcord-video-{index}"))
+            .thread_name(|index| format!("patina-video-{index}"))
             .build()
             .ok()
     })

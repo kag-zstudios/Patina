@@ -3,7 +3,7 @@
 //! Adapted from Serein (crates/client-core/src/client_profile.rs),
 //! Copyright (c) Serein contributors, MIT OR Apache-2.0.
 //!
-//! Requests RustCord sends name the client they come from, the way Discord's
+//! Requests Patina sends name the client they come from, the way Discord's
 //! own web client names itself: the same properties, headers and connection
 //! settings, on every transport. Nothing here carries account data, and of
 //! the PC only what a browser tells every site: its language and time zone
@@ -15,7 +15,7 @@
 //! here and checked against the module discord.com serves — every one of
 //! 2558 random inputs identical — and the launch ID is a fresh UUIDv4 per
 //! run, as the web client's is per page load. The mod check reports what is
-//! true here: RustCord loads no client mods, so it says so, as the web
+//! true here: Patina loads no client mods, so it says so, as the web
 //! client does in a plain browser. The analytics telemetry
 //! (`client_heartbeat_session_id`, `client_app_state`: whether the window is
 //! focused) is still not imitated. Keep it that way.
@@ -61,7 +61,7 @@ const SAFARI_VERSION: &str = "18.5";
 /// looked up (the stable web client's on 2026-12-10).
 pub const CLIENT_BUILD_NUMBER: u64 = 692_354;
 /// What IDENTIFY says this client can read (`capabilities`), as the web
-/// client sends it (2026-11-27). What each bit asks for, and what RustCord
+/// client sends it (2026-11-27). What each bit asks for, and what Patina
 /// does with it, is listed in [`crate::gateway`].
 pub const CAPABILITIES: u64 = 1_767_421;
 /// `X-Debug-Options`: the web client's developer options that are on, and
@@ -258,7 +258,7 @@ pub fn user_agent() -> String {
 
 /// The client hints Chromium attaches to every request (`Sec-CH-UA`,
 /// `-Mobile`, `-Platform`), for the version [`user_agent`] names. None on
-/// macOS, where RustCord says it is Safari, which sends none.
+/// macOS, where Patina says it is Safari, which sends none.
 pub fn client_hints() -> Option<[(&'static str, String); 3]> {
     if cfg!(target_os = "macos") {
         return None;
@@ -273,9 +273,9 @@ pub fn client_hints() -> Option<[(&'static str, String); 3]> {
 /// `Sec-CH-UA` of the browser [`user_agent`] names, version `major`.
 ///
 /// On Windows that is the login page's own browser, WebView2, which names
-/// itself Microsoft Edge and adds a WebView2 brand. RustCord says the same,
+/// itself Microsoft Edge and adds a WebView2 brand. Patina says the same,
 /// so a login keeps one browser from sign-in to its own requests (#153: the
-/// page sent Edge's client hints under a Chrome user agent, then RustCord's
+/// page sent Edge's client hints under a Chrome user agent, then Patina's
 /// requests named Google Chrome).
 fn browser_brands(major: u32) -> String {
     if cfg!(windows) {
@@ -319,7 +319,7 @@ fn chromium_brands(major: u32, brand: &str, extra: Option<&str>) -> String {
 /// are not the client's own, sets the version and variant bits a UUID carries,
 /// and writes the result as a UUID-shaped string. This is that computation.
 /// (The field also looks for 26 client-mod globals — BetterDiscord, Vendetta,
-/// Vencord, and the rest — and sets a bit per family it finds; RustCord loads
+/// Vencord, and the rest — and sets a bit per family it finds; Patina loads
 /// no mods, so those bits stay clear, matching `has_client_mods` below.)
 ///
 /// Checked byte for byte against the module discord.com serves: every one of
@@ -454,7 +454,7 @@ pub const WEBSOCKET_HEADER_ORDER: [&str; 11] = [
 
 /// The TLS handshake and HTTP/2 settings of the browser [`user_agent`]
 /// names, for connections to discord.com: Edge's on Windows, Chrome's on
-/// Linux, Safari's on macOS (Edge's and Chrome's are the same handshake). The profile's own headers are left out: RustCord sends
+/// Linux, Safari's on macOS (Edge's and Chrome's are the same handshake). The profile's own headers are left out: Patina sends
 /// the web client's, with the version it names.
 ///
 /// Chrome 149 is wreq-util's newest profile; every one of its Chrome profiles
