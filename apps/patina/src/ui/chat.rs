@@ -6654,6 +6654,8 @@ fn role_open_id() -> egui::Id {
         }
         let Some(cm) = self.context_menu else { return };
         let media = super::menu_media(ctx);
+        // A right-clicked link (not the picture's own, which has its rows).
+        let link = super::menu_link(ctx).filter(|l| media.as_ref().is_none_or(|(_, ml)| ml != l));
         let emoji_markdown = super::menu_emoji(ctx);
         let expression = super::expression_manager::menu_expression(ctx);
         let expression_rows = expression.as_ref().map(|e| self.expression_rows(e)).unwrap_or_default();
@@ -6730,8 +6732,6 @@ fn role_open_id() -> egui::Id {
             CopyId,
             /// Bookmark Message / Remove Bookmark.
             Bookmark(bool),
-            /// Create Reminder: opens the popover at this point.
-            Reminder(Pos2),
             /// Remove Reactions' submenu, opened at this point.
             RemoveReactionsMenu(Pos2),
             RemoveAllReactions,
@@ -6742,10 +6742,19 @@ fn role_open_id() -> egui::Id {
             SaveImage,
             CopyMediaLink,
             OpenMediaLink,
+            CopyLinkUrl,
+            OpenLinkUrl,
             /// ExpressionManager's rows.
             Expression(plugins::plugins::expression_manager::Act),
         }
         let mut choice = None;
+        // Create Reminder / Apps: Discord's submenus, open while their row is
+        // hovered (and after, while the pointer is on its way to them).
+        enum Sub {
+            Reminder(Pos2),
+            Apps(Pos2),
+        }
+        let mut sub = None;
 
         let area = egui::Area::new(egui::Id::new("message_context_menu"))
             .order(Order::Foreground)
@@ -6816,14 +6825,13 @@ fn role_open_id() -> egui::Id {
                             if bm.clicked() {
                                 choice = Some(Choice::Bookmark(!bookmarked.unwrap_or(false)));
                             }
-                            let rem = menu_row(ui, &t, icon::CLOCK, if reminder_due.is_some() { "Edit Reminder" } else { "Create Reminder" }, false, false);
-                            if rem.clicked() {
-                                choice = Some(Choice::Reminder(rem.rect.right_top()));
+                            let rem = menu_row(ui, &t, icon::CLOCK, if reminder_due.is_some() { "Edit Reminder" } else { "Create Reminder" }, false, true);
+                            if rem.hovered() || rem.clicked() {
+                                sub = Some(Sub::Reminder(rem.rect.right_top() + vec2(12.0, -8.0)));
                             }
-                            // Discord's "Apps" submenu, beside the reminder's.
                             let apps = menu_row(ui, &t, icon::APPS, "Apps", false, true);
-                            if apps.clicked() {
-                                ui.ctx().data_mut(|d| d.insert_temp(Self::apps_menu_id(), (self.guild_of(&m).unwrap_or_default(), apps.rect.right_top() + vec2(8.0, 0.0))));
+                            if apps.hovered() || apps.clicked() {
+                                sub = Some(Sub::Apps(apps.rect.right_top() + vec2(12.0, -8.0)));
                             }
                             if loaded && menu_row(ui, &t, icon::UNREAD, "Mark Unread", false, false).clicked() {
                                 choice = Some(Choice::MarkUnread);
@@ -6837,7 +6845,9 @@ fn role_open_id() -> egui::Id {
                         }
                         // The red rows, as Discord groups them: the reactions'
                         // removals, then the embeds and the deletion.
-                        if (!m.reactions.is_empty() && (mine || moderates)) || ((mine || m.meta.failed || (moderates && live)) && !m.meta.deleted) {
+                        let can_delete = (mine || m.meta.failed || (moderates && live)) && !m.meta.deleted;
+                        let can_report = !mine && live && loaded;
+                        if (!m.reactions.is_empty() && (mine || moderates)) || can_delete || can_report {
                             menu_separator(ui, &t);
                             // Discord's "Remove Reactions" is a submenu: one
                             // row per emoji reaction.
@@ -6850,7 +6860,7 @@ fn role_open_id() -> egui::Id {
                             if loaded && !m.reactions.is_empty() && (mine || moderates) && menu_row(ui, &t, icon::DELETE, "Remove All Reactions", true, false).clicked() {
                                 choice = Some(Choice::RemoveAllReactions);
                             }
-                            if (mine || m.meta.failed || (moderates && live)) && !m.meta.deleted {
+                            if can_delete {
                                 if let Some((label, danger)) = embeds_row {
                                     if menu_row(ui, &t, "\u{E8B9}", label, danger, false).clicked() {
                                         choice = Some(Choice::ToggleEmbeds);
@@ -6859,9 +6869,10 @@ fn role_open_id() -> egui::Id {
                                 if menu_row(ui, &t, icon::DELETE, "Delete Message", true, false).clicked() {
                                     choice = Some(Choice::Delete);
                                 }
-                                if menu_row(ui, &t, icon::HELP, "Report Message", true, false).clicked() {
-                                    ui.ctx().data_mut(|d| d.insert_temp(Self::report_msg_id(), (m.channel_id, m.id)));
-                                }
+                            }
+                            // (Discord offers no report of your own messages.)
+                            if can_report && menu_row(ui, &t, icon::HELP, "Report Message", true, false).clicked() {
+                                ui.ctx().data_mut(|d| d.insert_temp(Self::report_msg_id(), (m.channel_id, m.id)));
                             }
                         }
                         menu_separator(ui, &t);
@@ -6889,13 +6900,14 @@ fn role_open_id() -> egui::Id {
                                 ui.ctx().data_mut(|d| d.insert_temp(super::stats_id(), on));
                             }
                         }
-                        if !plugin_actions.is_empty() {
+                        // A right-clicked link, as Discord ends its menu with it.
+                        if link.is_some() {
                             menu_separator(ui, &t);
-                            ui.label(bold("  PLUGINS").size(10.5).color(t.text_muted));
-                            for (plugin, action) in &plugin_actions {
-                                if menu_row(ui, &t, icon::PLUGIN, &action.label, action.danger, false).clicked() {
-                                    choice = Some(Choice::Plugin(*plugin, action.id));
-                                }
+                            if menu_row(ui, &t, icon::LINK, "Copy Link", false, false).clicked() {
+                                choice = Some(Choice::CopyLinkUrl);
+                            }
+                            if menu_row(ui, &t, icon::OPEN_EXTERNAL, "Open Link", false, false).clicked() {
+                                choice = Some(Choice::OpenLinkUrl);
                             }
                         }
                         // On a picture, like Discord: the image itself, then its link.
@@ -6938,13 +6950,46 @@ fn role_open_id() -> egui::Id {
                                 }
                             }
                         }
+                        if !plugin_actions.is_empty() {
+                            menu_separator(ui, &t);
+                            ui.label(bold("  PLUGINS").size(10.5).color(t.text_muted));
+                            for (plugin, action) in &plugin_actions {
+                                if menu_row(ui, &t, icon::PLUGIN, &action.label, action.danger, false).clicked() {
+                                    choice = Some(Choice::Plugin(*plugin, action.id));
+                                }
+                            }
+                        }
                     });
             });
 
         let clicked_away = area.response.clicked_elsewhere() && ctx.cumulative_pass_nr() > cm.opened_frame + 1;
         let (c, id) = (cm.channel, cm.msg);
+        let in_menu = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| area.response.rect.contains(p));
+        let close_apps = |ctx: &egui::Context| ctx.data_mut(|d| d.remove::<(Id, Id, Pos2)>(Self::apps_menu_id()));
+        match sub {
+            Some(Sub::Reminder(at)) => {
+                close_apps(ctx);
+                if self.reminder_menu.is_none_or(|r| r.msg != id) {
+                    self.reminder_menu = Some(ReminderMenu { channel: c, msg: id, pos: at, opened_frame: ctx.cumulative_pass_nr() });
+                }
+            }
+            Some(Sub::Apps(at)) => {
+                self.reminder_menu = None;
+                if ctx.data(|d| d.get_temp::<(Id, Id, Pos2)>(Self::apps_menu_id())).is_none() {
+                    ctx.data_mut(|d| d.insert_temp(Self::apps_menu_id(), (c, id, at)));
+                }
+            }
+            // Another row: the submenu goes.
+            None if in_menu => {
+                self.reminder_menu = None;
+                close_apps(ctx);
+            }
+            None => {}
+        }
         if let Some(choice) = choice {
             self.context_menu = None;
+            self.reminder_menu = None;
+            close_apps(ctx);
             match choice {
                 Choice::React(e) => {
                     self.use_emoji(&e);
@@ -6987,9 +7032,6 @@ fn role_open_id() -> egui::Id {
                 }
                 Choice::CopyId => ctx.copy_text(m.id.to_string()),
                 Choice::Bookmark(on) => self.set_bookmark(c, id, on),
-                Choice::Reminder(at) => {
-                    self.reminder_menu = Some(ReminderMenu { channel: c, msg: id, pos: at, opened_frame: self.ctx.cumulative_pass_nr() });
-                }
                 Choice::RemoveReactionsMenu(at) => {
                     self.reactions_menu = Some(ReminderMenu { channel: c, msg: id, pos: at, opened_frame: self.ctx.cumulative_pass_nr() });
                 }
@@ -7023,6 +7065,16 @@ fn role_open_id() -> egui::Id {
                 Choice::OpenMediaLink => {
                     if let Some((_, link)) = &media {
                         ctx.open_url(egui::OpenUrl::new_tab(link));
+                    }
+                }
+                Choice::CopyLinkUrl => {
+                    if let Some(l) = &link {
+                        ctx.copy_text(l.clone());
+                    }
+                }
+                Choice::OpenLinkUrl => {
+                    if let Some(l) = &link {
+                        super::leaving::open_link(ctx, l);
                     }
                 }
             }
@@ -7089,10 +7141,12 @@ fn role_open_id() -> egui::Id {
         }
     }
 
-    /// Discord's "Apps" submenu: the server's apps, opened on a click.
+    /// Discord's "Apps" submenu on a message: the message commands of the
+    /// apps here, each run on the message ("No Commands Available" if none).
     pub fn apps_menu_ui(&mut self, ctx: &egui::Context) {
-        let Some((guild, pos)) = ctx.data(|d| d.get_temp::<(Id, egui::Pos2)>(Self::apps_menu_id())) else { return };
+        let Some((ch, msg, pos)) = ctx.data(|d| d.get_temp::<(Id, Id, egui::Pos2)>(Self::apps_menu_id())) else { return };
         let t = self.theme.clone();
+        let commands = self.message_commands(ch);
         let mut chosen = None;
         let area = egui::Area::new(egui::Id::new("apps_menu"))
             .order(Order::Foreground)
@@ -7108,44 +7162,45 @@ fn role_open_id() -> egui::Id {
                     .show(ui, |ui| {
                         ui.set_width(204.0);
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        let mut rows: Vec<(Id, discord::model::User)> = Vec::new();
-                        for ((g, u), _) in self.store.members.iter() {
-                            if *g != guild {
-                                continue;
-                            }
-                            if let Some(user) = self.store.users.get(u).filter(|u| u.bot) {
-                                rows.push((*u, user.clone()));
-                            }
-                        }
-                        rows.sort_by(|a, b| a.1.display_name().cmp(&b.1.display_name()));
-                        if rows.is_empty() {
-                            ui.label(RichText::new(crate::i18n::tr("No apps here.")).size(13.0).color(t.text_muted));
-                            return;
-                        }
-                        for (id, user) in &rows {
-                            let (rect, resp) = ui.allocate_exact_size(vec2(188.0, 32.0), Sense::click());
+                        let list = match &commands {
+                            None => return super::ctx_row(ui, &t, None, crate::i18n::tr("Loading…"), None, false, false).on_hover_cursor(CursorIcon::Default),
+                            Some(l) if l.is_empty() => return super::ctx_row(ui, &t, None, crate::i18n::tr("No Commands Available"), None, false, false).on_hover_cursor(CursorIcon::Default),
+                            Some(l) => l,
+                        };
+                        for (i, (name, icon_url, _)) in list.iter().enumerate() {
+                            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
                             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                             if resp.hovered() {
-                                ui.painter().rect_filled(rect, 6.0, t.bg_hover);
+                                ui.painter().rect_filled(rect, 4.0, t.bg_hover);
                             }
-                            let av = Rect::from_min_size(pos2(rect.left() + 6.0, rect.center().y - 12.0), vec2(24.0, 24.0));
-                            egui::Image::new(super::avatar_uri(user, 48, false)).rounding(12.0).paint_at(ui, av);
-                            let g = ui.painter().layout_no_wrap(user.display_name().to_string(), FontId::proportional(14.0), Color32::PLACEHOLDER);
-                            ui.painter().galley(pos2(rect.left() + 36.0, rect.center().y - g.size().y / 2.0), g, t.text_normal);
+                            let av = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 10.0), vec2(20.0, 20.0));
+                            match icon_url {
+                                Some(u) => egui::Image::new(u.as_str()).rounding(10.0).paint_at(ui, av),
+                                None => {
+                                    ui.painter().circle_filled(av.center(), 10.0, t.accent);
+                                }
+                            }
+                            let g = ui.painter().layout_no_wrap(name.clone(), crate::style::medium(14.0), Color32::PLACEHOLDER);
+                            ui.painter().galley(pos2(av.right() + 8.0, rect.center().y - g.size().y / 2.0), g, t.interactive_normal);
                             if resp.clicked() {
-                                chosen = Some(*id);
+                                chosen = Some(i);
                             }
                         }
+                        ui.allocate_response(vec2(0.0, 0.0), Sense::hover())
                     });
             });
         let clicked_away = area.response.clicked_elsewhere();
-        if let Some(user) = chosen {
-            ctx.data_mut(|d| d.remove::<(Id, egui::Pos2)>(Self::apps_menu_id()));
-            if let Some(u) = self.store.users.get(&user).cloned() {
-                self.apply_action(UiAction::OpenProfile { user: Box::new(u), guild: Some(guild), pos });
+        if let Some(cmd) = chosen.and_then(|i| commands.as_ref()?.get(i)).map(|c| c.2.clone()) {
+            ctx.data_mut(|d| d.remove::<(Id, Id, egui::Pos2)>(Self::apps_menu_id()));
+            self.context_menu = None;
+            if let Err(e) = self.run_message_command(ch, msg, &cmd) {
+                self.toast(e, true);
             }
-        } else if clicked_away || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            ctx.data_mut(|d| d.remove::<(Id, egui::Pos2)>(Self::apps_menu_id()));
+        } else if (clicked_away && self.context_menu.is_none()) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ctx.data_mut(|d| d.remove::<(Id, Id, egui::Pos2)>(Self::apps_menu_id()));
+        }
+        if commands.is_none() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
 
@@ -7316,15 +7371,7 @@ fn role_open_id() -> egui::Id {
         let t = self.theme.clone();
         let (_, due) = self.saved_state(rm.channel, rm.msg);
         let mut choice = None;
-        // Discord's presets, its own durations.
-        const MS: [(i64, &str); 6] = [
-            (30 * 60 * 1000, "In 30 minutes"),
-            (60 * 60 * 1000, "In 1 hour"),
-            (2 * 60 * 60 * 1000, "In 2 hours"),
-            (4 * 60 * 60 * 1000, "In 4 hours"),
-            (24 * 60 * 60 * 1000, "In 1 day"),
-            (7 * 24 * 60 * 60 * 1000, "In 1 week"),
-        ];
+        let presets = reminder_presets(chrono::Local::now());
         let area = egui::Area::new(egui::Id::new("reminder_menu"))
             .order(Order::Foreground)
             .fixed_pos(rm.pos)
@@ -7339,14 +7386,17 @@ fn role_open_id() -> egui::Id {
                     .show(ui, |ui| {
                         ui.set_width(188.0);
                         ui.spacing_mut().item_spacing.y = 1.0;
+                        // Discord's "Remind Me" heading.
+                        let (r, _) = ui.allocate_exact_size(vec2(188.0, 30.0), Sense::hover());
+                        ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Remind Me"), FontId::proportional(14.0), t.text_muted);
                         if due.is_some() && super::ctx_row(ui, &t, None, crate::i18n::tr("Remove Reminder"), None, false, true).clicked() {
                             choice = Some(0usize);
                         }
                         if due.is_some() {
                             menu_separator(ui, &t);
                         }
-                        for (i, (_, label)) in MS.iter().enumerate() {
-                            if super::ctx_row(ui, &t, None, crate::i18n::tr(label), None, false, true).clicked() {
+                        for (i, (label, _)) in presets.iter().enumerate() {
+                            if super::ctx_row(ui, &t, None, label, None, false, true).clicked() {
                                 choice = Some(i + 1);
                             }
                         }
@@ -7359,13 +7409,34 @@ fn role_open_id() -> egui::Id {
                 self.remove_reminder(rm.channel, rm.msg);
             } else {
                 // As Discord sends it: an ISO 8601 instant, UTC.
-                let when = chrono::Utc::now() + chrono::Duration::milliseconds(MS[choice - 1].0);
+                let when = presets[choice - 1].1.with_timezone(&chrono::Utc);
                 self.set_reminder(rm.channel, rm.msg, &when.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
             }
         } else if clicked_away || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.reminder_menu = None;
         }
     }
+}
+
+/// Discord's reminder times, from `now`: in 30 minutes, 1 hour and 4 hours,
+/// tomorrow at 9 AM and next Monday at 9 AM, with their labels.
+fn reminder_presets(now: chrono::DateTime<chrono::Local>) -> Vec<(String, chrono::DateTime<chrono::Local>)> {
+    use chrono::{Datelike, TimeZone};
+    let mut out = vec![
+        (crate::i18n::tr("in 30m").to_string(), now + chrono::Duration::minutes(30)),
+        (crate::i18n::tr("in 1h").to_string(), now + chrono::Duration::hours(1)),
+        (crate::i18n::tr("in 4h").to_string(), now + chrono::Duration::hours(4)),
+    ];
+    let nine = |d: chrono::NaiveDate| d.and_hms_opt(9, 0, 0).and_then(|n| chrono::Local.from_local_datetime(&n).earliest());
+    let today = now.date_naive();
+    if let Some(t) = nine(today + chrono::Duration::days(1)) {
+        out.push((crate::i18n::trf("Tomorrow at {time}", &[("time", &crate::dates::format(&t, crate::dates::Format::Time))]), t));
+    }
+    let to_monday = (7 - today.weekday().num_days_from_monday() as i64) % 7;
+    if let Some(t) = nine(today + chrono::Duration::days(if to_monday == 0 { 7 } else { to_monday })) {
+        out.push((crate::i18n::trf("Monday at {time}", &[("time", &crate::dates::format(&t, crate::dates::Format::Time))]), t));
+    }
+    out
 }
 
 /// Move the cursor down to the next whole point below `origin` (the list's top).

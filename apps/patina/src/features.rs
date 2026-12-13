@@ -270,7 +270,8 @@ pub struct ForwardState {
     pub msg: Id,
     pub search: String,
     pub note: String,
-    pub target: Option<Id>,
+    /// Where it goes: up to five places, as Discord allows.
+    pub targets: Vec<Id>,
 }
 
 pub struct PendingUpload {
@@ -1294,17 +1295,19 @@ impl Patina {
     // ---- message actions --------------------------------------------------
 
     pub fn start_forward(&mut self, channel: Id, msg: Id) {
-        self.forward = Some(ForwardState { share: None, channel, msg, search: String::new(), note: String::new(), target: None });
+        self.forward = Some(ForwardState { share: None, channel, msg, search: String::new(), note: String::new(), targets: Vec::new() });
     }
 
     /// "Share Profile": pick where their profile link goes.
     pub fn start_share(&mut self, link: String) {
-        self.forward = Some(ForwardState { share: Some(link), channel: Id(0), msg: Id(0), search: String::new(), note: String::new(), target: None });
+        self.forward = Some(ForwardState { share: Some(link), channel: Id(0), msg: Id(0), search: String::new(), note: String::new(), targets: Vec::new() });
     }
 
     pub fn send_forward(&mut self) {
         let Some(f) = self.forward.take() else { return };
-        let Some(target) = f.target else { return };
+        if f.targets.is_empty() {
+            return;
+        }
         let guild_id = self.store.channels.get(&f.channel).and_then(|c| c.guild_id);
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 11);
         let nonce = || {
@@ -1315,23 +1318,29 @@ impl Patina {
                 .unwrap_or(0);
             Id(Id::from_timestamp_ms(ms).0 | n).to_string()
         };
-        let message = match &f.share {
-            Some(text) => OutgoingMessage { channel_id: target, content: text.clone(), nonce: nonce(), ..Default::default() },
-            None => OutgoingMessage {
-                channel_id: target,
-                nonce: nonce(),
-                message_reference: Some(MessageReference { kind: 1, message_id: f.msg, channel_id: f.channel, guild_id }),
-                ..Default::default()
-            },
-        };
-        self.backend.send(Command::Send(message));
-        if !f.note.trim().is_empty() {
-            let mut note = OutgoingMessage { channel_id: target, content: f.note.trim().to_string(), nonce: nonce(), ..Default::default() };
-            if self.plugins.before_send(&mut note) {
-                self.backend.send(Command::Send(note));
+        for &target in &f.targets {
+            let message = match &f.share {
+                Some(text) => OutgoingMessage { channel_id: target, content: text.clone(), nonce: nonce(), ..Default::default() },
+                None => OutgoingMessage {
+                    channel_id: target,
+                    nonce: nonce(),
+                    message_reference: Some(MessageReference { kind: 1, message_id: f.msg, channel_id: f.channel, guild_id }),
+                    ..Default::default()
+                },
+            };
+            self.backend.send(Command::Send(message));
+            if !f.note.trim().is_empty() {
+                let mut note = OutgoingMessage { channel_id: target, content: f.note.trim().to_string(), nonce: nonce(), ..Default::default() };
+                if self.plugins.before_send(&mut note) {
+                    self.backend.send(Command::Send(note));
+                }
             }
         }
-        self.toast(crate::i18n::trf("Forwarded to {name}", &[("name", &self.destination_name(target))]), false);
+        let name = match f.targets.as_slice() {
+            [one] => self.destination_name(*one),
+            many => crate::i18n::trf("{n} places", &[("n", &many.len())]),
+        };
+        self.toast(crate::i18n::trf("Forwarded to {name}", &[("name", &name)]), false);
     }
 
     pub fn destination_name(&self, channel: Id) -> String {

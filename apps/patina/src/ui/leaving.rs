@@ -31,6 +31,11 @@ const AT_ONCE: &str = "link_opened_at_once";
 /// `url` as it always does. While the pointer is on it, the middle button
 /// is the link's rather than autoscroll's, unless it's the Push-to-Talk key.
 pub fn link_clicked(resp: &egui::Response, url: &str) -> bool {
+    // (A right-click: the message menu offers Copy Link / Open Link.)
+    if resp.secondary_clicked() {
+        let frame = resp.ctx.cumulative_pass_nr();
+        resp.ctx.data_mut(|d| d.insert_temp(egui::Id::new(super::MENU_LINK_CLICK), (url.to_owned(), frame)));
+    }
     if crate::hotkey::is_push_to_talk(crate::hotkey::MIDDLE_BUTTON) {
         return resp.clicked();
     }

@@ -1387,6 +1387,9 @@ fn thumb_texture(ctx: &egui::Context, placeholder: &str) -> Option<egui::Texture
 
 /// Where a right-clicked picture waits for the message menu that opens on it.
 const MENU_MEDIA_CLICK: &str = "menu_media_click";
+/// A link right-clicked (leaving::link_clicked), and the message menu's.
+const MENU_LINK_CLICK: &str = "menu_link_click";
+const MENU_LINK: &str = "menu_link";
 const MENU_MEDIA: &str = "menu_media";
 
 /// A right-click landed on this picture: remember it (the file to copy and
@@ -1427,6 +1430,10 @@ pub fn claim_menu_media(ctx: &egui::Context) {
             None => d.remove::<String>(egui::Id::new(MENU_EMOJI)),
         }
         expression_manager::claim(d, frame);
+        match d.remove_temp::<(String, u64)>(egui::Id::new(MENU_LINK_CLICK)).filter(|c| c.1 + 1 >= frame) {
+            Some((link, _)) => d.insert_temp(egui::Id::new(MENU_LINK), link),
+            None => d.remove::<String>(egui::Id::new(MENU_LINK)),
+        }
         let click = d.remove_temp::<(String, String, u64)>(egui::Id::new(MENU_MEDIA_CLICK));
         match click.filter(|c| c.2 + 1 >= frame) {
             Some((image, link, _)) => d.insert_temp(egui::Id::new(MENU_MEDIA), (image, link)),
@@ -1438,6 +1445,11 @@ pub fn claim_menu_media(ctx: &egui::Context) {
 /// Whether a media link is a video file (its extension, before any query).
 pub fn is_video_link(link: &str) -> bool {
     crate::video_player::is_video(link.split(['?', '#']).next().unwrap_or(link), None)
+}
+
+/// The open message menu's right-clicked link.
+pub fn menu_link(ctx: &egui::Context) -> Option<String> {
+    ctx.data(|d| d.get_temp(egui::Id::new(MENU_LINK)))
 }
 
 /// The open message menu's picture: (file, link).

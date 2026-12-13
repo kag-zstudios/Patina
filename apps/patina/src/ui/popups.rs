@@ -6,7 +6,7 @@ use crate::features::PickerTarget;
 use crate::style::{bold, icon_font};
 use discord::model::{channel_kind, Id};
 use eframe::egui::{
-    self, epaint::Shadow, pos2, vec2, Align, Align2, Button, Color32, FontId, Frame, Key, Label, Layout, Margin,
+    self, epaint::Shadow, pos2, vec2, Align2, Button, Color32, FontId, Frame, Key, Label, Margin,
     Order, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui,
 };
 
@@ -294,112 +294,195 @@ impl Patina {
 
     // ---- forward dialog -----------------------------------------------------
 
+    /// Discord's "Forward To" (and "Share Profile"): your conversations and
+    /// the channels you may write in, most recently active first, with
+    /// checkboxes (up to five), what's being sent, an optional message and
+    /// Send.
     pub fn forward_ui(&mut self, ctx: &egui::Context) {
         let Some(mut f) = self.forward.take() else { return };
         let t = self.theme.clone();
         let source = self.store.message(f.channel, f.msg).cloned();
         let search = f.search.to_lowercase();
+        const MAX_TARGETS: usize = 5;
 
-        // (channel id, label, sublabel, avatar url, is_dm)
-        let mut dests: Vec<(Id, String, String, Option<String>, bool)> = Vec::new();
+        struct Dest {
+            id: Id,
+            name: String,
+            sub: String,
+            /// A conversation's picture, or the channel's server icon (with a #).
+            picture: Option<String>,
+            server: bool,
+            last: Id,
+        }
+        let mut dests: Vec<Dest> = Vec::new();
         for id in self.store.dm_list() {
             let Some(c) = self.store.channels.get(&id) else { continue };
-            let avatar = (c.kind == channel_kind::DM)
-                .then(|| c.recipients.first().map(|u| u.avatar_or_default(64)))
-                .flatten();
-            dests.push((id, self.store.label(c), String::new(), avatar, true));
+            let one = (c.kind == channel_kind::DM).then(|| c.recipients.first()).flatten();
+            dests.push(Dest {
+                id,
+                name: self.store.label(c),
+                sub: one.map(|u| u.username.clone()).unwrap_or_default(),
+                picture: one.map(|u| u.avatar_or_default(64)),
+                server: false,
+                last: c.last_message_id.unwrap_or(id),
+            });
         }
         for gid in &self.store.guild_order {
             let Some(g) = self.store.guilds.get(gid) else { continue };
-            for row in self.store.channel_rows(*gid) {
-                if let crate::store::ChannelRow::Channel { id, name, kind, .. } = row {
-                    if channel_kind::is_text(kind) {
-                        dests.push((id, format!("#{name}"), g.guild.name.clone(), None, false));
-                    }
+            for c in self.store.channels.values().filter(|c| c.guild_id == Some(*gid) && channel_kind::is_text(c.kind) && !channel_kind::is_thread(c.kind)) {
+                if self.store.is_hidden(c) || !self.store.can_send(c) {
+                    continue;
                 }
+                dests.push(Dest {
+                    id: c.id,
+                    name: crate::store::Store::channel_label(c),
+                    sub: g.guild.name.clone(),
+                    picture: g.guild.icon_url(64),
+                    server: true,
+                    last: c.last_message_id.unwrap_or(c.id),
+                });
             }
         }
-        dests.retain(|(_, l, s, ..)| search.is_empty() || l.to_lowercase().contains(&search) || s.to_lowercase().contains(&search));
+        dests.retain(|d| search.is_empty() || d.name.to_lowercase().contains(&search) || d.sub.to_lowercase().contains(&search));
+        dests.sort_by_key(|d| std::cmp::Reverse(d.last));
 
-        let (mut send, mut cancel) = (false, false);
-        let mut open = true;
-        let window = egui::Window::new(if f.share.is_some() { crate::i18n::tr("Share Profile") } else { crate::i18n::tr("Forward To") })
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_width(440.0)
-            .frame(Frame::window(&ctx.style()).fill(t.bg_primary).inner_margin(16.0))
-            .show(ctx, |ui| {
-                let what = if f.share.is_some() { crate::i18n::tr("Select where you want to share this profile.") } else { crate::i18n::tr("Select where you want to share this message.") };
-                ui.label(RichText::new(what).color(t.text_muted));
-                ui.add_space(8.0);
-                ui.add(TextEdit::singleline(&mut f.search).hint_text(crate::i18n::tr("Search")).desired_width(f32::INFINITY).margin(vec2(8.0, 7.0)));
-                ui.add_space(8.0);
-                ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
-                    for (id, label, sub, avatar, dm) in &dests {
-                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let selected = f.target == Some(*id);
-                        if selected || resp.hovered() {
-                            ui.painter().rect_filled(rect, 4.0, t.bg_hover);
-                        }
-                        let av = Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(30.0, 30.0));
-                        if *dm {
-                            paint_avatar(ui, av, avatar.clone(), label);
-                        } else {
-                            super::paint_hashtag(ui.painter(), Rect::from_center_size(av.center(), vec2(20.0, 20.0)), t.text_muted);
-                        }
-                        let painter = ui.painter_at(rect.shrink2(vec2(0.0, 2.0)));
-                        painter.text(pos2(rect.left() + 46.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(15.0), t.header_primary);
-                        if !sub.is_empty() {
-                            let w = painter.layout_no_wrap(label.clone(), FontId::proportional(15.0), t.header_primary).size().x;
-                            painter.text(pos2(rect.left() + 54.0 + w, rect.center().y), Align2::LEFT_CENTER, sub, FontId::proportional(13.0), t.text_muted);
-                        }
-                        // Radio circle.
-                        let c = pos2(rect.right() - 20.0, rect.center().y);
-                        ui.painter().circle_stroke(c, 9.0, Stroke::new(2.0_f32, if selected { t.accent } else { t.interactive_normal }));
-                        if selected {
-                            ui.painter().circle_filled(c, 5.0, t.accent);
-                        }
-                        if resp.clicked() {
-                            f.target = Some(*id);
-                        }
+        // What goes: the message's text (or the profile's link) and its picture.
+        let (preview, thumb) = match (&f.share, &source) {
+            (Some(link), _) => (link.clone(), None),
+            (None, Some(m)) => {
+                let thumb = m
+                    .attachments
+                    .iter()
+                    .find(|a| a.is_image())
+                    .map(|a| a.proxy_url.clone())
+                    .or_else(|| m.embeds.iter().find_map(|e| e.thumbnail.as_ref().or(e.image.as_ref())).map(|i| i.proxy_url.clone().unwrap_or_else(|| i.url.clone())));
+                // (A link in <…>, which only hides its embed, shows bare.)
+                let words = m.content.split_whitespace().map(|w| if w.starts_with("<http") && w.ends_with('>') { &w[1..w.len() - 1] } else { w });
+                let text = if m.content.is_empty() { crate::i18n::trf("{n} attachment(s)", &[("n", &m.attachments.len())]) } else { words.collect::<Vec<_>>().join(" ") };
+                (text, thumb)
+            }
+            (None, None) => (String::new(), None),
+        };
+        let link_like = preview.starts_with("http://") || preview.starts_with("https://");
+
+        let mut send = false;
+        let title = if f.share.is_some() { "Share Profile" } else { "Forward To" };
+        let open = super::compose_tools::modal(ctx, &t, "forward_modal", title, 440.0, f.note.is_empty(), |ui| {
+            // (Under the title, as Discord's subtitle.)
+            ui.add_space(-16.0);
+            let what = if f.share.is_some() { "Select where you want to share this profile." } else { "Select where you want to share this message." };
+            ui.label(RichText::new(crate::i18n::tr(what)).size(14.0).color(t.header_secondary));
+            ui.add_space(16.0);
+            // The search box: a magnifier, then the text.
+            Frame::none().fill(t.bg_tertiary).rounding(8.0).stroke(Stroke::new(1.0_f32, t.border_subtle)).inner_margin(Margin::symmetric(12.0, 0.0)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(40.0);
+                    ui.label(RichText::new(crate::style::icon::SEARCH).font(icon_font(14.0)).color(t.interactive_normal));
+                    ui.add_space(4.0);
+                    let r = ui.add(TextEdit::singleline(&mut f.search).frame(false).hint_text(crate::i18n::tr("Search")).desired_width(f32::INFINITY).font(FontId::proportional(16.0)));
+                    if ui.memory(|m| m.focused().is_none()) {
+                        r.request_focus();
                     }
                 });
-                if let Some(m) = &source {
-                    ui.add_space(8.0);
-                    Frame::none().fill(t.bg_secondary).rounding(6.0).inner_margin(10.0).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(bold(m.display_name()).size(13.0).color(t.header_secondary));
-                        let snippet: String = m.content.chars().take(200).collect();
-                        let snippet = if snippet.is_empty() { crate::i18n::trf("{n} attachment(s)", &[("n", &m.attachments.len())]) } else { snippet };
-                        ui.add(Label::new(RichText::new(snippet).color(t.text_normal)).wrap());
-                    });
-                }
-                if let Some(link) = &f.share {
-                    ui.add_space(8.0);
-                    Frame::none().fill(t.bg_secondary).rounding(6.0).inner_margin(10.0).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(Label::new(RichText::new(link).color(t.text_link)).truncate());
-                    });
-                }
-                ui.add_space(8.0);
-                ui.add(TextEdit::singleline(&mut f.note).hint_text(crate::i18n::tr("Add an optional message…")).desired_width(f32::INFINITY).margin(vec2(8.0, 8.0)));
-                ui.add_space(12.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_send = f.target.is_some();
-                    let send_btn = ui.add_enabled(
-                        can_send,
-                        Button::new(RichText::new(crate::i18n::tr("Send")).color(Color32::WHITE)).fill(t.accent).min_size(vec2(90.0, 36.0)),
-                    );
-                    send |= send_btn.clicked();
-                    cancel |= ui.add(Button::new(crate::i18n::tr("Cancel")).frame(false).min_size(vec2(70.0, 36.0))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
-                });
             });
-        // Clicking off the dialog closes it, unless a message is typed in.
-        let off = f.note.is_empty() && window.is_some_and(|w| super::pressed_outside(ctx, w.response.rect));
-        if !open || cancel || off || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            ui.add_space(8.0);
+            ScrollArea::vertical().max_height(336.0).auto_shrink([false, true]).show_rows(ui, 48.0, dests.len(), |ui, range| {
+                for d in &dests[range] {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let checked = f.targets.contains(&d.id);
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, 8.0, t.bg_hover);
+                    }
+                    let av = Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(32.0, 32.0));
+                    paint_avatar(ui, av, d.picture.clone(), if d.server { &d.sub } else { &d.name });
+                    if d.server {
+                        // The channel's "#", in a ring at the picture's corner.
+                        let b = Rect::from_center_size(av.right_bottom() - vec2(2.0, 2.0), vec2(18.0, 18.0));
+                        ui.painter().circle_filled(b.center(), 9.0, t.surface_high);
+                        ui.painter().circle_filled(b.center(), 7.0, t.bg_tertiary);
+                        super::paint_hashtag(ui.painter(), b.shrink(4.5), t.interactive_normal);
+                    }
+                    let text = ui.painter().with_clip_rect(Rect::from_min_max(pos2(av.right() + 12.0, rect.top()), pos2(rect.right() - 44.0, rect.bottom())));
+                    let name_y = if d.sub.is_empty() { rect.center().y } else { rect.center().y - 8.0 };
+                    super::paint_text_emoji(ui, &text, pos2(av.right() + 12.0, name_y), &d.name, crate::style::medium(16.0), t.header_primary);
+                    if !d.sub.is_empty() {
+                        text.text(pos2(av.right() + 12.0, rect.center().y + 10.0), Align2::LEFT_CENTER, &d.sub, FontId::proportional(12.0), t.header_secondary);
+                    }
+                    // Discord's checkbox: a 24 px rounded square.
+                    let bx = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(22.0, 22.0));
+                    if checked {
+                        ui.painter().rect_filled(bx, 6.0, t.accent);
+                        ui.painter().text(bx.center(), Align2::CENTER_CENTER, crate::style::icon::CHECK, icon_font(13.0), Color32::WHITE);
+                    } else {
+                        ui.painter().rect_stroke(bx.shrink(0.75), 6.0, Stroke::new(1.5_f32, t.interactive_normal));
+                    }
+                    if resp.clicked() {
+                        if checked {
+                            f.targets.retain(|x| *x != d.id);
+                        } else if f.targets.len() < MAX_TARGETS {
+                            f.targets.push(d.id);
+                        }
+                    }
+                }
+            });
+            if dests.is_empty() {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| ui.label(RichText::new(crate::i18n::tr("No results found")).size(14.0).color(t.text_muted)));
+                ui.add_space(24.0);
+            }
+            // What's sent: a quote bar, the text (a link in link colour), the picture.
+            ui.add_space(12.0);
+            let top = ui.cursor().top();
+            let w = ui.available_width();
+            ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0_f32, t.border_subtle));
+            ui.add_space(16.0);
+            if !preview.is_empty() || thumb.is_some() {
+                let h = 56.0;
+                let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(4.0, h)), 2.0, t.interactive_muted);
+                let text_right = if thumb.is_some() { r.right() - h - 12.0 } else { r.right() };
+                let job = egui::text::LayoutJob::simple(preview.clone(), FontId::proportional(14.0), if link_like { t.text_link } else { t.text_normal }, text_right - r.left() - 16.0);
+                let mut job = job;
+                job.wrap.max_rows = 2;
+                job.wrap.overflow_character = Some('…');
+                let g = ui.fonts(|fo| fo.layout_job(job));
+                ui.painter().galley(pos2(r.left() + 16.0, r.center().y - g.size().y / 2.0), g, t.text_normal);
+                if let Some(u) = &thumb {
+                    let tr = Rect::from_min_size(pos2(r.right() - h, r.top()), vec2(h, h));
+                    egui::Image::new(u.as_str()).rounding(8.0).fit_to_exact_size(tr.size()).paint_at(ui, tr);
+                }
+                ui.add_space(16.0);
+            }
+            // The optional message, and Send.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let send_w = 100.0;
+                Frame::none().fill(t.bg_tertiary).rounding(8.0).stroke(Stroke::new(1.0_f32, t.border_subtle)).inner_margin(Margin::symmetric(12.0, 0.0)).show(ui, |ui| {
+                    ui.set_width(w - send_w - 8.0 - 24.0);
+                    ui.set_height(44.0);
+                    ui.centered_and_justified(|ui| {
+                        let r = ui.add(TextEdit::singleline(&mut f.note).frame(false).hint_text(crate::i18n::tr("Add an optional message…")).font(FontId::proportional(16.0)));
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !f.targets.is_empty() {
+                            send = true;
+                        }
+                    });
+                });
+                let can = !f.targets.is_empty();
+                let (r, b) = ui.allocate_exact_size(vec2(send_w, 44.0), if can { Sense::click() } else { Sense::hover() });
+                let fill = if !can { t.accent.gamma_multiply(0.5) } else if b.hovered() { t.accent_hover() } else { t.accent };
+                ui.painter().rect_filled(r, 8.0, fill);
+                let fg = if can { Color32::WHITE } else { Color32::from_white_alpha(140) };
+                let g = ui.painter().layout_no_wrap(crate::i18n::tr("Send").to_string(), crate::style::medium(14.0), fg);
+                let gx = r.center().x - (g.size().x + 20.0) / 2.0;
+                ui.painter().galley(pos2(gx, r.center().y - g.size().y / 2.0), g.clone(), fg);
+                ui.painter().text(pos2(gx + g.size().x + 12.0, r.center().y), Align2::CENTER_CENTER, "\u{E724}", icon_font(14.0), fg);
+                if can && b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    send = true;
+                }
+            });
+        });
+        if !open {
             return;
         }
         self.forward = Some(f);

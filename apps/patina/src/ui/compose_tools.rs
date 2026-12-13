@@ -200,7 +200,7 @@ fn button(ui: &mut Ui, label: &str, fill: Color32, fg: Color32, size: egui::Vec2
 
 /// Modal chrome: dimmed app, centred card, title, close. Returns false on close
 /// (`click_off`: a click on the dimmed app closes it too).
-fn modal(ctx: &egui::Context, t: &Theme, id: &str, title: &str, width: f32, click_off: bool, body: impl FnOnce(&mut Ui)) -> bool {
+pub(super) fn modal(ctx: &egui::Context, t: &Theme, id: &str, title: &str, width: f32, click_off: bool, body: impl FnOnce(&mut Ui)) -> bool {
     let mut open = !ctx.input(|i| i.key_pressed(Key::Escape));
     let screen = ctx.screen_rect();
     egui::Area::new(egui::Id::new((id, "dim"))).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
@@ -372,6 +372,27 @@ fn command_entries(index: &Value) -> Vec<CommandEntry> {
         }
     }
     out
+}
+
+/// Message commands (Discord's "Apps" submenu on a message) from a
+/// command index: (name, app icon, command).
+fn message_command_entries(index: &Value) -> Vec<(String, Option<String>, Value)> {
+    let apps: Vec<&Value> = index["applications"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    index["application_commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["type"].as_u64() == Some(3))
+        .map(|c| {
+            let app_id = c["application_id"].as_str().unwrap_or("");
+            let icon = apps
+                .iter()
+                .find(|a| a["id"].as_str() == Some(app_id))
+                .and_then(|a| a["icon"].as_str())
+                .map(|h| format!("https://cdn.discordapp.com/app-icons/{app_id}/{h}.png?size=64"));
+            (c["name"].as_str().unwrap_or("").to_string(), icon, c.clone())
+        })
+        .collect()
 }
 
 /// Discord's built-in commands: they only change your message's text.
@@ -1383,17 +1404,7 @@ impl Patina {
             return;
         }
         let t = self.theme.clone();
-        let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id);
-        let tags: Vec<(String, String)> = match guild {
-            Some(g) => vec![(format!("apps:g:{g}"), format!("/guilds/{g}/application-command-index"))],
-            None => vec![(format!("apps:c:{ch}"), format!("/channels/{ch}/application-command-index"))],
-        }
-        .into_iter()
-        .chain(std::iter::once(("apps:me".to_string(), "/users/@me/application-command-index".to_string())))
-        .collect();
-        for (tag, path) in &tags {
-            self.api_get_once(tag, path.clone());
-        }
+        let tags = self.command_indexes(ch);
         let mut entries: Vec<CommandEntry> = self.connection_entries();
         let mut loading = false;
         let mut error = None;
@@ -1612,6 +1623,75 @@ impl Patina {
         } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.compose.apps_dismissed = Some((ch, draft));
         }
+    }
+
+    /// The command indexes a channel's commands come from (its server's, or
+    /// the DM's, and your own apps'): (tag, path), each asked for once.
+    fn command_indexes(&mut self, ch: Id) -> Vec<(String, String)> {
+        let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id);
+        let tags: Vec<(String, String)> = match guild {
+            Some(g) => vec![(format!("apps:g:{g}"), format!("/guilds/{g}/application-command-index"))],
+            None => vec![(format!("apps:c:{ch}"), format!("/channels/{ch}/application-command-index"))],
+        }
+        .into_iter()
+        .chain(std::iter::once(("apps:me".to_string(), "/users/@me/application-command-index".to_string())))
+        .collect();
+        for (tag, path) in &tags {
+            self.api_get_once(tag, path.clone());
+        }
+        tags
+    }
+
+    /// The message commands for a message in `ch` (the menu's Apps
+    /// submenu): (name, app icon, command). None while they load.
+    pub(super) fn message_commands(&mut self, ch: Id) -> Option<Vec<(String, Option<String>, Value)>> {
+        let mut out: Vec<(String, Option<String>, Value)> = Vec::new();
+        let mut loading = false;
+        for (tag, _) in self.command_indexes(ch) {
+            match self.api_result(&tag) {
+                Some(Ok(v)) => {
+                    for e in message_command_entries(v) {
+                        if !out.iter().any(|o| o.2["id"] == e.2["id"]) {
+                            out.push(e);
+                        }
+                    }
+                }
+                Some(Err(_)) => {}
+                None => loading = true,
+            }
+        }
+        out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        (!loading || !out.is_empty()).then_some(out)
+    }
+
+    /// Run a message command on `msg`, as Discord's client sends it.
+    pub(super) fn run_message_command(&mut self, ch: Id, msg: Id, cmd: &Value) -> Result<(), String> {
+        let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id);
+        let session_id = self.store.session_id.clone().ok_or(crate::i18n::tr("Not connected yet, try again in a moment."))?;
+        let mut body = json!({
+            "type": 2,
+            "application_id": cmd["application_id"],
+            "guild_id": guild.map(|g| g.to_string()),
+            "channel_id": ch.to_string(),
+            "session_id": session_id,
+            "nonce": Id::from_timestamp_ms(crate::app::now_ms()).0.to_string(),
+            "analytics_location": "message_context_menu",
+            "data": {
+                "version": cmd["version"],
+                "id": cmd["id"],
+                "name": cmd["name"],
+                "type": 3,
+                "target_id": msg.to_string(),
+                "options": [],
+                "application_command": cmd,
+                "attachments": [],
+            },
+        });
+        if let Some(g) = cmd["guild_id"].as_str() {
+            body["data"]["guild_id"] = json!(g);
+        }
+        self.api("cmd:run", Method::POST, "/interactions", Some(body));
+        Ok(())
     }
 
     /// The picked command in this channel's message box, for drawing it:
