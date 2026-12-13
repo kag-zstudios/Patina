@@ -2119,6 +2119,69 @@ impl Store {
         self.channels.get(&channel).filter(|c| channel_kind::is_thread(c.kind)).and_then(|c| c.parent_id).unwrap_or(channel)
     }
 
+    /// A thread's (a forum post's) member list, as Discord shows it, from
+    /// `GET /channels/{thread}/thread-members?with_member=true`: only the
+    /// people in the thread, online ones under their highest hoisted role
+    /// (else "Online"), then "Offline"; by name within each group.
+    pub fn thread_member_list(&self, guild: Id, answer: &Value) -> MemberList {
+        let roles = self.guilds.get(&guild).map(|g| g.guild.roles.as_slice()).unwrap_or(&[]);
+        let mut members: Vec<(String, String, ListItem)> = Vec::new();
+        for tm in answer.as_array().into_iter().flatten() {
+            let m = &tm["member"];
+            let Ok(user) = User::deserialize(&m["user"]) else { continue };
+            let presence = tm
+                .get("presence")
+                .or_else(|| m.get("presence"))
+                .and_then(parse_presence)
+                .map(|(_, p)| p)
+                .or_else(|| self.presences.get(&user.id).cloned())
+                .unwrap_or_default();
+            let member_roles = ids(&m["roles"]);
+            let online = presence.status != "offline" && !presence.status.is_empty();
+            let group = if online {
+                roles
+                    .iter()
+                    .filter(|r| r.hoist && member_roles.contains(&r.id))
+                    .max_by_key(|r| r.position)
+                    .map_or_else(|| "online".to_string(), |r| r.id.to_string())
+            } else {
+                "offline".to_string()
+            };
+            let nick = m["nick"].as_str().map(String::from);
+            let name = nick.clone().unwrap_or_else(|| user.display_name().to_string()).to_lowercase();
+            let item = ListItem::Member {
+                user,
+                nick,
+                roles: member_roles,
+                styles: member_styles(m),
+                presence,
+                boosting_since: m["premium_since"].as_str().map(String::from),
+                timeout_until: member_timeout(m),
+            };
+            members.push((group, name, item));
+        }
+        // Hoisted roles by position, then Online, then Offline.
+        let rank = |g: &str| match g {
+            "online" => (1, 0),
+            "offline" => (2, 0),
+            id => (0, -roles.iter().find(|r| r.id.to_string() == id).map_or(0, |r| r.position as i64)),
+        };
+        members.sort_by(|a, b| rank(&a.0).cmp(&rank(&b.0)).then_with(|| a.1.cmp(&b.1)));
+        let mut list = MemberList { member_count: members.len() as u32, ..MemberList::default() };
+        for (group, _, item) in members {
+            if group != "offline" {
+                list.online_count += 1;
+            }
+            let count = list.group_counts.entry(group.clone()).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                list.items.push(Some(ListItem::Group { id: group, count: 0 }));
+            }
+            list.items.push(Some(item));
+        }
+        list
+    }
+
     /// GUILD_MEMBER_LIST_UPDATE: SYNC / INSERT / UPDATE / DELETE / INVALIDATE.
     pub fn member_list_update(&mut self, v: &Value) {
         let Some(gid) = Id::from_value(&v["guild_id"]) else { return };
@@ -2977,6 +3040,48 @@ mod tests {
         assert!(!can(23), "media post");
         assert!(can(100));
         assert!(!can(101), "Discord's system DM");
+    }
+
+    /// A forum post's member list holds only the post's members: online ones
+    /// under their hoisted role or "Online", offline ones last.
+    #[test]
+    fn thread_member_list_groups_the_threads_members() {
+        let mut store = Store::default();
+        let gid = store
+            .upsert_guild(&json!({
+                "id": "500",
+                "properties": { "name": "Server" },
+                "roles": [{ "id": "500", "name": "@everyone", "permissions": "0" },
+                          { "id": "7", "name": "Staff", "hoist": true, "position": 3, "permissions": "0" }],
+            }))
+            .unwrap();
+        store.presences.insert(Id(2), Presence { status: "online".into(), ..Presence::default() });
+        let member = |id: &str, name: &str, roles: Value, presence: Option<&str>| {
+            let mut v = json!({ "user_id": id, "member": { "user": { "id": id, "username": name }, "roles": roles } });
+            if let Some(status) = presence {
+                v["presence"] = json!({ "user": { "id": id }, "status": status });
+            }
+            v
+        };
+        let answer = json!([
+            member("1", "zed", json!([]), Some("offline")),
+            member("2", "bob", json!([]), None),
+            member("3", "amy", json!(["7"]), Some("dnd")),
+            member("4", "al", json!([]), Some("idle")),
+        ]);
+        let list = store.thread_member_list(gid, &answer);
+        let rows: Vec<String> = list
+            .items
+            .iter()
+            .map(|i| match i {
+                Some(ListItem::Group { id, .. }) => format!("[{id}]"),
+                Some(ListItem::Member { user, .. }) => user.username.clone(),
+                None => "?".into(),
+            })
+            .collect();
+        assert_eq!(rows, ["[7]", "amy", "[online]", "al", "bob", "[offline]", "zed"]);
+        assert_eq!((list.member_count, list.online_count), (4, 3));
+        assert_eq!(list.group_counts["online"], 2);
     }
 
     /// A server's tag comes in its READY `properties.profile` and goes away

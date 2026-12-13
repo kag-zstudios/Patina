@@ -553,6 +553,8 @@ impl RustCord {
         }
         self.video_overlay(ui, rect, &resp, url, rounding, bare, actions);
         self.video_stats_overlay(ui, rect, url);
+        // A right-click: the message menu gets Save Video and the media links.
+        super::note_media(ui, &resp, url, url);
     }
 
     /// Discord's "Stats for Nerds" toggle puts the clip's state over it: its
@@ -677,12 +679,14 @@ impl RustCord {
                 actions.push(UiAction::VideoMute);
             }
             // "0:01 / 0:36" after an 8 px gap: 4 px around the text, 2 px
-            // around the slash. Left out where the box is too narrow for it.
+            // around the slash. The seek bar comes first: on a narrow (portrait)
+            // video the time is left out so the bar keeps room to be used.
+            const MIN_RAIL: f32 = 48.0;
             let total = st.duration.map(crate::video_player::fmt_time).unwrap_or_else(|| "-:--".into());
             let mut x = bar.left() + 32.0 + 8.0 + 4.0;
             let parts = [crate::video_player::fmt_time(st.position), "/".to_string(), total].map(|s| painter.layout_no_wrap(s, crate::style::medium(12.0), Color32::WHITE));
             let time_w = parts.iter().map(|g| g.size().x).sum::<f32>() + 4.0;
-            if x + time_w + 4.0 <= buttons_left {
+            if x + time_w + 4.0 + 14.0 + MIN_RAIL <= buttons_left {
                 for (i, g) in parts.into_iter().enumerate() {
                     let w = g.size().x;
                     painter.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, Color32::WHITE);

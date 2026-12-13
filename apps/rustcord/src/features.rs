@@ -1673,12 +1673,26 @@ impl RustCord {
     // ---- profiles ---------------------------------------------------------
 
     pub fn open_profile(&mut self, user: User, guild: Option<Id>, pos: Pos2) {
-        if !self.profiles.contains_key(&(user.id, guild)) || self.profiles.get(&(user.id, guild)).is_some_and(|r| r.is_err()) {
+        if self.webhook_profile(&user, guild) {
+            // (Nothing to ask Discord: see `webhook_profile`.)
+        } else if !self.profiles.contains_key(&(user.id, guild)) || self.profiles.get(&(user.id, guild)).is_some_and(|r| r.is_err()) {
             self.backend.send(Command::FetchProfile { user: user.id, guild });
         }
         // (A reply to their status left unfinished last time is forgotten.)
         self.ctx.data_mut(|d| d.remove::<String>(egui::Id::new(("status_reply", user.id.0))));
         self.profile = Some(ProfilePopout { user, guild, pos, opened_frame: self.frame(), dm_draft: String::new() });
+    }
+
+    /// A webhook's "user" (a message posted through a webhook: discriminator
+    /// 0000) has no profile; Discord's client doesn't ask for one, and asking
+    /// gets 404 Unknown User. Its card shows what the message gave, with
+    /// nothing left loading. Returns whether `user` is one.
+    pub fn webhook_profile(&mut self, user: &User, guild: Option<Id>) -> bool {
+        let webhook = user.discriminator.as_deref() == Some("0000");
+        if webhook {
+            self.profiles.entry((user.id, guild)).or_insert_with(|| Err(String::new()));
+        }
+        webhook
     }
 
     // ---- GIFs ---------------------------------------------------------------

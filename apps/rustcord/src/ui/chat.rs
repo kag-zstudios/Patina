@@ -70,7 +70,9 @@ pub enum UiAction {
     /// A reaction's tooltip was clicked: open the Reactions dialog on it.
     OpenReactions { channel: Id, msg: Id, emoji: ReactionEmoji },
     /// A reaction is hovered: find out who reacted.
-    FetchReactors { channel: Id, msg: Id, emoji: ReactionEmoji, count: u32, burst: bool },
+    /// (`hovered`: asked for the hovered chip; otherwise WhoReacted's lookup
+    /// for a reaction on screen, which waits its turn.)
+    FetchReactors { channel: Id, msg: Id, emoji: ReactionEmoji, count: u32, burst: bool, hovered: bool },
     /// A `</command:id>` mention was clicked: put it in the message box.
     UseCommand(String),
     /// A link in an embed or a bot's link button was clicked (see `leaving::open_link`).
@@ -644,6 +646,9 @@ fn new_pill(painter: &egui::Painter, right: f32, y: f32) {
 
 /// Where the "who reacted" lookup for a reaction is kept (a changed count
 /// asks again).
+/// How many of WhoReacted's on-screen lookups may be out at once.
+const REACTOR_LOOKUPS_AT_ONCE: usize = 2;
+
 fn reactors_tag(msg: Id, emoji: &ReactionEmoji, count: u32, burst: bool) -> String {
     format!("rx:{msg}:{}:{}:{count}:{}", emoji.id.map_or(0, |i| i.0), emoji.name.as_deref().unwrap_or(""), u8::from(burst))
 }
@@ -1602,12 +1607,19 @@ impl RustCord {
                 }
             }
             UiAction::OpenReactions { channel, msg, emoji } => self.open_reactions(channel, msg, Some(&emoji)),
-            UiAction::FetchReactors { channel, msg, emoji, count, burst } => {
+            UiAction::FetchReactors { channel, msg, emoji, count, burst, hovered } => {
                 // (Discord web doesn't ask who reacted in a server you only preview.)
                 if self.store.lurking_in(channel) {
                     return;
                 }
                 let tag = reactors_tag(msg, &emoji, count, burst);
+                // WhoReacted's lookups for the reactions on screen go out a
+                // couple at a time, not all at once: a channel full of
+                // reactions asked 40 at once and Discord answered 429. The
+                // rest are asked again on later frames as these come back.
+                if !hovered && !self.api_pending.contains(&tag) && self.api_pending.iter().filter(|t| t.starts_with("rx:")).count() >= REACTOR_LOOKUPS_AT_ONCE {
+                    return;
+                }
                 let name = emoji.name.clone().unwrap_or_default();
                 let spec = match emoji.id {
                     Some(id) => format!("{name}:{id}"),
@@ -1916,6 +1928,11 @@ impl RustCord {
         }
     }
 
+    /// Whether `channel` is a post in a forum (or media) channel.
+    pub(super) fn is_forum_post(&self, channel: &Channel) -> bool {
+        channel_kind::is_thread(channel.kind) && channel.parent_id.and_then(|p| self.store.channels.get(&p)).is_some_and(|p| channel_kind::is_forum(p.kind))
+    }
+
     fn welcome_header(&self, ui: &mut Ui, channel: &Channel, name: &str) {
         let t = &self.theme;
         ui.add_space(24.0);
@@ -1939,6 +1956,25 @@ impl RustCord {
                         paint_avatar(ui, rect, Some(super::group_dm_icon(ui.ctx(), channel, 160)), name);
                         (name.to_string(), crate::i18n::trf("Welcome to the beginning of the {name} group.", &[("name", &name)]))
                     }
+                    // A forum post: Discord's speech bubble and the post's
+                    // title, nothing under it (the first message follows).
+                    k if channel_kind::is_thread(k) && self.is_forum_post(channel) => {
+                        let (rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon::MESSAGE, crate::style::icon_font(40.0), t.interactive_normal);
+                        (name.to_string(), String::new())
+                    }
+                    // Any other thread: its name and who started it.
+                    k if channel_kind::is_thread(k) => {
+                        let (rect, _) = ui.allocate_exact_size(vec2(68.0, 68.0), Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 34.0, t.input_bg);
+                        super::paint_icon(ui.painter(), Rect::from_center_size(rect.center(), vec2(42.0, 42.0)), icon::THREAD, t.header_primary);
+                        let starter = channel.owner_id.and_then(|u| {
+                            let nick = channel.guild_id.and_then(|g| self.store.members.get(&(g, u))).and_then(|m| m.nick.clone());
+                            nick.or_else(|| self.store.users.get(&u).map(|u| u.display_name().to_string()))
+                        });
+                        let subtitle = starter.map(|who| crate::i18n::trf("Started by {name}", &[("name", &who)])).unwrap_or_default();
+                        (name.to_string(), subtitle)
+                    }
                     _ => {
                         let (rect, _) = ui.allocate_exact_size(vec2(68.0, 68.0), Sense::hover());
                         ui.painter().circle_filled(rect.center(), 34.0, t.input_bg);
@@ -1947,14 +1983,14 @@ impl RustCord {
                     }
                 };
                 ui.label(bold(title).size(32.0).color(t.header_primary));
-                ui.label(RichText::new(subtitle).size(text_px()).color(t.header_secondary));
+                if !subtitle.is_empty() {
+                    ui.label(RichText::new(subtitle).size(text_px()).color(t.header_secondary));
+                }
             });
         });
-        ui.add_space(16.0);
-        let y = ui.cursor().top();
-        let x = ui.max_rect().x_range();
-        ui.painter().hline((x.min + 16.0)..=(x.max - 16.0), y, Stroke::new(1.0_f32, t.bg_hover));
-        ui.add_space(4.0);
+        // (No rule under it: the first message's date divider follows, as in
+        // Discord, and a rule here doubled it.)
+        ui.add_space(20.0);
     }
 
     pub(super) fn message_list(
@@ -4065,7 +4101,7 @@ fn role_open_id() -> egui::Id {
                 if m.kind == 24 {
                     return;
                 }
-                if resp.hovered() {
+                if resp.hovered() && m.webhook_id.is_none() {
                     self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
@@ -4097,9 +4133,9 @@ fn role_open_id() -> egui::Id {
                 self.role_dot(ui, m);
                 self.timeout_badge(ui, m);
                 super::bot_badge(ui, t, &m.author);
-                if let Some(e) = self.rencord.enabled("PlatformIndicators").filter(|e| e.settings.bool("messages")) {
+                if self.rencord.enabled("PlatformIndicators").is_some_and(|e| e.settings.bool("messages")) {
                     if let Some(cs) = self.store.client_status_of(m.author.id) {
-                        super::platform_indicators_ui(ui, cs, e.settings.bool("colorMobileIndicator"), t.text_muted);
+                        super::platform_indicators_ui(ui, cs);
                     }
                 }
                 self.latency_clock(ui, m);
@@ -4257,7 +4293,7 @@ fn role_open_id() -> egui::Id {
                     return;
                 }
                 // Hovering a name / avatar fetches the profile ahead of the click.
-                if resp.hovered() {
+                if resp.hovered() && m.webhook_id.is_none() {
                     self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
@@ -4345,9 +4381,9 @@ fn role_open_id() -> egui::Id {
                         }
                         self.timeout_badge(ui, m);
                         super::bot_badge(ui, t, &m.author);
-                        if let Some(e) = self.rencord.enabled("PlatformIndicators").filter(|e| e.settings.bool("messages")) {
+                        if self.rencord.enabled("PlatformIndicators").is_some_and(|e| e.settings.bool("messages")) {
                             if let Some(cs) = self.store.client_status_of(m.author.id) {
-                                super::platform_indicators_ui(ui, cs, e.settings.bool("colorMobileIndicator"), t.text_muted);
+                                super::platform_indicators_ui(ui, cs);
                             }
                         }
                         if let Some((ch, tip)) = self.voice_indicator(m.author.id, "showInMessages") {
@@ -4954,10 +4990,10 @@ fn role_open_id() -> egui::Id {
                     // Discord shows the avatars without being hovered: the
                     // lookup goes out for every reaction on screen (asked once).
                     if who.is_some() && !burst && self.who_reacted.get(&(m.id, super::message_motion::emoji_key(&r.emoji))).is_none() {
-                        actions.push(UiAction::FetchReactors { channel: m.channel_id, msg: m.id, emoji: r.emoji.clone(), count, burst });
+                        actions.push(UiAction::FetchReactors { channel: m.channel_id, msg: m.id, emoji: r.emoji.clone(), count, burst, hovered: false });
                     }
                     if chip.hovered() {
-                        actions.push(UiAction::FetchReactors { channel: m.channel_id, msg: m.id, emoji: r.emoji.clone(), count, burst });
+                        actions.push(UiAction::FetchReactors { channel: m.channel_id, msg: m.id, emoji: r.emoji.clone(), count, burst, hovered: true });
                     }
                     self.reactors_tooltip(chip, m, r, count, burst, actions);
                 }
@@ -6572,7 +6608,8 @@ fn role_open_id() -> egui::Id {
         // Discord's bookmark and reminder state lives in the saved-messages
         // list, which its client fetches once at startup; here it is fetched
         // the first time a menu opens and kept for the session.
-        if loaded && !self.api_results.contains_key("saved-messages") && !self.api_pending.contains("saved-messages") {
+        let may_ask = self.saved_messages_retry_at.is_none_or(|at| std::time::Instant::now() >= at);
+        if loaded && may_ask && !self.api_results.contains_key("saved-messages") && !self.api_pending.contains("saved-messages") {
             self.api("saved-messages", reqwest::Method::GET, "/users/@me/saved-messages?bookmark_ids=true", None);
         }
         let (bookmarked, reminder_due) = self.saved_state(cm.channel, cm.msg);
@@ -6765,12 +6802,14 @@ fn role_open_id() -> egui::Id {
                             }
                         }
                         // On a picture, like Discord: the image itself, then its link.
-                        if media.is_some() {
+                        // (A video: no Copy Image, and Save Video.)
+                        if let Some((_, link)) = &media {
+                            let video = super::is_video_link(link);
                             menu_separator(ui, &t);
-                            if menu_row(ui, &t, icon::COPY, "Copy Image", false, false).clicked() {
+                            if !video && menu_row(ui, &t, icon::COPY, "Copy Image", false, false).clicked() {
                                 choice = Some(Choice::CopyImage);
                             }
-                            if menu_row(ui, &t, icon::DOWNLOAD, "Save Image", false, false).clicked() {
+                            if menu_row(ui, &t, icon::DOWNLOAD, if video { "Save Video" } else { "Save Image" }, false, false).clicked() {
                                 choice = Some(Choice::SaveImage);
                             }
                             menu_separator(ui, &t);

@@ -317,6 +317,25 @@ fn rail_badge(ui: &Ui, t: &Theme, icon: Rect, count: u32) {
 /// Discord's mention-badge red (--status-danger in the refresh).
 const BADGE_RED: Color32 = Color32::from_rgb(210, 45, 57);
 
+/// An unread channel's row in the channel list, for the "New Unreads" pill.
+struct UnreadRow {
+    id: Id,
+    rect: Rect,
+    mentions: u32,
+}
+
+/// Keeps an unread (or mentioning) row for the pill, and scrolls the list to
+/// it, animated, when the pill was clicked for it.
+fn note_unread(ui: &Ui, rows: &mut Vec<UnreadRow>, jump: Option<Id>, id: Id, rect: Rect, unread: bool, mentions: u32) {
+    if jump == Some(id) {
+        // A little room above it, so it isn't under the pill.
+        ui.scroll_to_rect(rect.expand2(vec2(0.0, 40.0)), Some(egui::Align::Min));
+    }
+    if unread || mentions > 0 {
+        rows.push(UnreadRow { id, rect, mentions });
+    }
+}
+
 /// Whether a rail row is drawn: only those in view, and the five or so just
 /// above and below it, so their pictures have loaded before they scroll in.
 /// (A long rail has well over a hundred rows, drawn again every frame; the
@@ -569,11 +588,7 @@ fn channel_row(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: bool
     } else {
         painter.text(pos2(inner.left() + 10.0, inner.center().y), Align2::LEFT_CENTER, icon_text, FontId::proportional(16.0), icon_c);
     }
-    let font = if unread && !muted {
-        FontId::new(16.0, egui::FontFamily::Name(crate::style::BOLD.into()))
-    } else {
-        crate::style::medium(16.0)
-    };
+    let font = unread_name_font(t, unread && !muted);
     let show_buttons = right.buttons > 0 && (selected || ui.rect_contains_pointer(rect));
     let mentions = if show_buttons { 0 } else { mentions };
     // Discord shows the user count only where nothing else sits.
@@ -658,6 +673,17 @@ impl UserLimitPill {
 
 /// A thread under its channel: Discord's "spine" down the left with an elbow
 /// into the row, the name in the channel font. `last`: the spine ends here.
+/// A channel or thread name in the list: 16 px medium. Unread, Discord makes
+/// it white and, only in the light theme, semibold
+/// (`--font-weight-semibold-1x-light-theme`: 600 there, 500 otherwise).
+fn unread_name_font(t: &Theme, unread: bool) -> FontId {
+    if unread && t.light {
+        FontId::new(16.0, egui::FontFamily::Name(crate::style::BOLD.into()))
+    } else {
+        crate::style::medium(16.0)
+    }
+}
+
 fn thread_row(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: bool, mentions: u32, name: &str, last: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), super::dense(34.0)), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -688,7 +714,7 @@ fn thread_row(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: bool,
     } else {
         t.channel_default
     };
-    let font = if unread && !muted { FontId::new(16.0, egui::FontFamily::Name(crate::style::BOLD.into())) } else { crate::style::medium(16.0) };
+    let font = unread_name_font(t, unread && !muted);
     let name_x = inner.left() + 8.0;
     let max_x = inner.right() - if mentions > 0 { 30.0 } else { 4.0 };
     let name = super::elide_text_emoji(ui, name, &font, max_x - name_x);
@@ -1552,6 +1578,7 @@ impl RustCord {
         // (behind the panel) with 16 px of padding after the last row, so no
         // channel ever shows beside or below the panel.
         let list_gap = self.lists_bottom_gap() + 4.0;
+        let mut unread_rows: Vec<UnreadRow> = Vec::new();
         let (new_scroll_y, list_rect) = CentralPanel::default()
             .frame(Frame::none().fill(if banner.is_some() { Color32::TRANSPARENT } else { t.page(t.bg_secondary) }))
             .show_inside(ui, |ui| {
@@ -1572,39 +1599,9 @@ impl RustCord {
                             // Discord: 12 px, then rows exactly 34 px apart.
                             ui.add_space(12.0);
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            // Discord's "New Unreads" pill at the top of the
-                            // list when the server has something unread: red
-                            // when you're mentioned, its own dark otherwise,
-                            // white text either way.
-                            let mentions = self.store.guild_mentions(g);
-                            if self.store.guild_unread(g) || mentions > 0 {
-                                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                let label = crate::i18n::tr("NEW UNREADS").to_string();
-                                let font = FontId::new(12.0, egui::FontFamily::Name(crate::style::BOLD.into()));
-                                let galley = ui.painter().layout_no_wrap(label, font, Color32::WHITE);
-                                let pill = Rect::from_center_size(rect.center(), vec2(galley.size().x + 40.0, 24.0));
-                                ui.painter().rect_filled(pill, 12.0, if mentions > 0 { BADGE_RED } else { Color32::from_rgb(49, 51, 56) });
-                                let cx = pill.center().x - galley.size().x / 2.0 + 6.0;
-                                ui.painter().galley(pos2(cx, pill.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
-                                // The caret before the text.
-                                let p = pos2(cx - 10.0, pill.center().y);
-                                ui.painter().line_segment([p + vec2(-4.0, 2.0), p], Stroke::new(1.5_f32, Color32::WHITE));
-                                ui.painter().line_segment([p, p + vec2(4.0, 2.0)], Stroke::new(1.5_f32, Color32::WHITE));
-                                if resp.clicked() {
-                                    // Discord jumps to the first unread; RustCord
-                                    // opens its channel.
-                                    if let Some(first) = self.store.channel_rows(g).iter().find_map(|r| match r {
-                                        ChannelRow::Channel { id, .. } if self.store.is_unread(*id) || self.store.mentions(*id) > 0 => Some(*id),
-                                        _ => None,
-                                    }) {
-                                        self.select_channel(Some(first));
-                                    }
-                                }
-                            }
                             // Banner, Boost Goal, Events / Server Shop / Members / Server Boosts.
                             self.guild_list_header(ui, g, &t, banner.as_deref());
-                            self.guild_channels(ui, g, &t)
+                            unread_rows = self.guild_channels(ui, g, &t);
                         }
                         None if self.discover.is_some() => {
                             ui.add_space(8.0);
@@ -1617,6 +1614,10 @@ impl RustCord {
                     }
                     ui.add_space(16.0);
                 });
+                if let Some(jump) = self.unread_pill(ui, out.inner_rect, &unread_rows) {
+                    self.unread_jump = Some(jump);
+                    ui.ctx().request_repaint();
+                }
                 (out.state.offset.y, out.inner_rect)
             })
             .inner;
@@ -1863,7 +1864,11 @@ impl RustCord {
         self.api("chan-reorder", reqwest::Method::PATCH, format!("/guilds/{gid}/channels"), Some(serde_json::Value::Array(body)));
     }
 
-    fn guild_channels(&mut self, ui: &mut Ui, gid: Id, t: &Theme) {
+    /// Draws a server's channel list; returns where its unread rows are, for
+    /// the "New Unreads" pill.
+    fn guild_channels(&mut self, ui: &mut Ui, gid: Id, t: &Theme) -> Vec<UnreadRow> {
+        let mut unread_rows: Vec<UnreadRow> = Vec::new();
+        let jump = self.unread_jump.take();
         // Rencord's ShowHiddenChannels: the channels you can't see too, as
         // its filter picks them.
         use rencord::plugins::show_hidden_channels as shc;
@@ -2002,7 +2007,9 @@ impl RustCord {
                         continue;
                     }
                     let muted = self.store.channel_muted(*id);
-                    if thread_row(ui, t, selected, unread, muted, mentions, name, *last).clicked() {
+                    let resp = thread_row(ui, t, selected, unread, muted, mentions, name, *last);
+                    note_unread(ui, &mut unread_rows, jump, *id, resp.rect, unread && !muted, mentions);
+                    if resp.clicked() {
                         select = Some(*id);
                     }
                 }
@@ -2040,6 +2047,7 @@ impl RustCord {
                         live: ch.is_some_and(|c| self.store.voice_is_live(c)),
                     };
                     let mut out = channel_row_ex(ui, t, selected, unread, muted, mentions, glyph, name, ex);
+                    note_unread(ui, &mut unread_rows, jump, *id, out.resp.rect, unread && !muted, mentions);
                     if can_manage {
                         out.resp = out.resp.interact(Sense::drag());
                         targets.push((out.resp.rect, *id, false));
@@ -2280,6 +2288,57 @@ impl RustCord {
         if let Some(cat) = create_in {
             self.server_dialog = Some(crate::features::ServerDialog::CreateChannel { guild: gid, parent: Some(cat), name: String::new(), kind: 0, private: false, category: false });
         }
+        unread_rows
+    }
+
+    /// Discord's "New Unreads" pill: while an unread channel of the list is
+    /// out of sight, a pill floats at the top (or bottom) edge of the list
+    /// pointing at it, red with the count when someone mentioned you there.
+    /// Clicking it scrolls the list to the nearest such channel. Returns the
+    /// channel to scroll to.
+    fn unread_pill(&self, ui: &mut Ui, view: Rect, rows: &[UnreadRow]) -> Option<Id> {
+        let above: Vec<&UnreadRow> = rows.iter().filter(|r| r.rect.bottom() <= view.top() + 4.0).collect();
+        let below: Vec<&UnreadRow> = rows.iter().filter(|r| r.rect.top() >= view.bottom() - 4.0).collect();
+        let mut jump = None;
+        // The nearest one above (the last of them), the nearest one below (the first).
+        for (side, list, target) in [(true, &above, above.last()), (false, &below, below.first())] {
+            let shown = ui.ctx().animate_bool_with_time(egui::Id::new(("unread_pill", side)), target.is_some(), 0.15);
+            let Some(target) = target else { continue };
+            if shown <= 0.0 {
+                continue;
+            }
+            let mentions: u32 = list.iter().map(|r| r.mentions).sum();
+            let label = match mentions {
+                0 => crate::i18n::tr("NEW UNREADS").to_string(),
+                1 => crate::i18n::tr("1 NEW MENTION").to_string(),
+                n => crate::i18n::trf("{count} NEW MENTIONS", &[("count", &n)]),
+            };
+            let font = FontId::new(12.0, egui::FontFamily::Name(crate::style::BOLD.into()));
+            let galley = ui.painter().layout_no_wrap(label, font, Color32::WHITE);
+            // Discord: 24 px tall, 8 px from the list's edge, the caret 12 px wide before the text.
+            let size = vec2(galley.size().x + 40.0, 24.0);
+            let slide = (1.0 - shown) * 8.0;
+            let y = if side { view.top() + 8.0 + size.y / 2.0 - slide } else { view.bottom() - 8.0 - size.y / 2.0 + slide };
+            let pill = Rect::from_center_size(pos2(view.center().x, y), size);
+            let resp = ui.interact(pill, egui::Id::new(("unread_pill_btn", side)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let fill = if mentions > 0 { BADGE_RED } else { Color32::from_rgb(0x3f, 0x41, 0x47) };
+            let fill = if resp.hovered() { fill.linear_multiply(1.15) } else { fill };
+            let p = ui.painter();
+            p.add(egui::Shape::rect_filled(pill.translate(vec2(0.0, 2.0)), 12.0, Color32::from_black_alpha((60.0 * shown) as u8)));
+            p.rect_filled(pill, 12.0, fill.gamma_multiply(shown));
+            let tx = pill.left() + 28.0;
+            p.galley(pos2(tx, pill.center().y - galley.size().y / 2.0), galley, Color32::WHITE.gamma_multiply(shown));
+            // The caret points where the unread channel is.
+            let c = pos2(pill.left() + 16.0, pill.center().y);
+            let d = if side { -2.0 } else { 2.0 };
+            let stroke = Stroke::new(1.75_f32, Color32::WHITE.gamma_multiply(shown));
+            p.line_segment([c + vec2(-4.0, -d), c + vec2(0.0, d)], stroke);
+            p.line_segment([c + vec2(0.0, d), c + vec2(4.0, -d)], stroke);
+            if resp.clicked() {
+                jump = Some(target.id);
+            }
+        }
+        jump
     }
 
     /// Home: Friends + the DM list. The "+" opens the New Message dialog;
@@ -2453,9 +2512,9 @@ impl RustCord {
             let mut name_end = name_rect.right();
             if let Some(u) = recipient {
                 let mut right_edge = name_rect.right();
-                if let Some(e) = self.rencord.enabled("PlatformIndicators").filter(|e| e.settings.bool("list")) {
+                if self.rencord.enabled("PlatformIndicators").is_some_and(|e| e.settings.bool("list")) {
                     if let Some(cs) = self.store.client_status_of(u.id) {
-                        let w = super::paint_platform_indicators(ui, &painter, right_edge + 5.0, name_y, cs, e.settings.bool("colorMobileIndicator"), t.text_muted, &resp);
+                        let w = super::paint_platform_indicators(ui, right_edge + 5.0, name_y, cs, &resp);
                         if w > 0.0 {
                             right_edge += 5.0 + w;
                         }

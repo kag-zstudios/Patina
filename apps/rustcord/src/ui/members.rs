@@ -37,10 +37,43 @@ impl RustCord {
         })
     }
 
+    /// A thread's own member list: asked of Discord when it opens and again
+    /// every half minute while it shows.
+    fn load_thread_members(&mut self, thread: Id, guild: Id) {
+        let tag = format!("thread-members:{thread}");
+        match self.api_take(&tag) {
+            Some(Ok(v)) => {
+                let list = self.store.thread_member_list(guild, &v);
+                self.thread_member_lists.insert(thread, (Some(list), std::time::Instant::now()));
+            }
+            Some(Err(e)) => {
+                log::warn!("thread {thread}: couldn't load its members: {e}");
+                self.thread_member_lists.insert(thread, (None, std::time::Instant::now()));
+            }
+            None => {}
+        }
+        let stale = self.thread_member_lists.get(&thread).is_none_or(|(_, at)| at.elapsed() > std::time::Duration::from_secs(30));
+        if stale && !self.api_busy(&tag) {
+            self.api(&tag, reqwest::Method::GET, format!("/channels/{thread}/thread-members?with_member=true&limit=100"), None);
+            if let Some((_, at)) = self.thread_member_lists.get_mut(&thread) {
+                *at = std::time::Instant::now();
+            }
+        }
+        if self.api_busy(&tag) {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+
     pub fn member_list_ui(&mut self, ui: &mut Ui) {
         let t = self.theme.clone();
         let Some(ch) = self.current_channel.map(|c| self.store.member_list_channel(c)) else { return };
         let Some((gid, list_id)) = self.store.list_id_for(ch) else { return };
+        // A thread (a forum post) lists only its own members, as in Discord.
+        let thread = self.current_channel.filter(|c| self.store.channels.get(c).is_some_and(|c| discord::model::channel_kind::is_thread(c.kind)));
+        if let Some(th) = thread {
+            self.load_thread_members(th, gid);
+        }
+        let thread_list = thread.map(|th| self.thread_member_lists.get(&th).map(|(l, _)| l.as_ref()));
         // Borrowed, not cloned: this runs every frame.
         let roles: &[discord::model::Role] = self.store.guilds.get(&gid).map(|g| g.guild.roles.as_slice()).unwrap_or(&[]);
         let role_name = |id: &str| -> String {
@@ -61,13 +94,16 @@ impl RustCord {
                 .unwrap_or(t.interactive_normal)
         };
 
-        let list = self.store.member_lists.get(&(gid, list_id));
+        let list = match thread_list {
+            // Loaded, or still loading (stand-in rows meanwhile).
+            Some(Some(Some(l))) => Some(l),
+            Some(None) => None,
+            // Discord refused: the parent channel's list.
+            Some(Some(None)) | None => self.store.member_lists.get(&(gid, list_id)),
+        };
+        let paged = !matches!(thread_list, Some(Some(Some(_))));
         let show_member_count = self.rencord.enabled("MemberCount").is_some_and(|e| e.settings.bool("memberList"));
-        let platform_cfg = self
-            .rencord
-            .enabled("PlatformIndicators")
-            .filter(|e| e.settings.bool("list"))
-            .map(|e| e.settings.bool("colorMobileIndicator"));
+        let platform_icons = self.rencord.enabled("PlatformIndicators").is_some_and(|e| e.settings.bool("list"));
         let role_headers = self.rencord.enabled(rencord::plugins::role_color_everywhere::ID).is_some_and(|e| {
             rencord::plugins::role_color_everywhere::shows(&e.settings, rencord::plugins::role_color_everywhere::Place::MemberList)
         });
@@ -237,9 +273,9 @@ impl RustCord {
                             }
                             x = mark.right();
                         }
-                        if let Some(color_by_status) = platform_cfg {
+                        if platform_icons {
                             let cs = if Some(user.id) == self.store.me_id() { &self.store.my_client_status } else { &presence.client_status };
-                            super::paint_platform_indicators(ui, &painter, x + 5.0, y, cs, color_by_status, t.text_muted, &resp);
+                            super::paint_platform_indicators(ui, x + 5.0, y, cs, &resp);
                         }
                         if let Some(sub) = &sub {
                             sub.paint(ui, &painter, pos2(av.right() + 12.0, inner.center().y + 9.0), t.text_muted);
@@ -262,7 +298,7 @@ impl RustCord {
             let loaded = list.items.len();
             loaded_items = loaded;
             let total = (list.member_count as usize).max(loaded);
-            if loaded > 0 && loaded < total && ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0))) {
+            if paged && loaded > 0 && loaded < total && ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0))) {
                 need_more = true;
             }
             ui.add_space(super::USER_PANEL_SPACE / 2.0);

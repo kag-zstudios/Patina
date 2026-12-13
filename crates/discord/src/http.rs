@@ -291,7 +291,12 @@ async fn rate_limited(route: &str, resp: wreq::Response) -> String {
     // (Cloudflare), which limits by address: everything waits, and without a
     // `Retry-After` for a good while, since pressing on is what gets banned.
     let from_discord = v.get("retry_after").is_some();
-    let secs = v.get("retry_after").and_then(Value::as_f64).or(header).unwrap_or(if from_discord { 1.0 } else { 30.0 });
+    // (A `Retry-After: 0` from in front of Discord is no invitation to try
+    // again at once: that answered every retry with another 429.)
+    let secs = match v.get("retry_after").and_then(Value::as_f64) {
+        Some(secs) => secs,
+        None => header.unwrap_or(30.0).max(5.0),
+    };
     let global = v.get("global").and_then(Value::as_bool).unwrap_or(!from_discord);
     RATE_LIMITED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     guard::rate_limited();

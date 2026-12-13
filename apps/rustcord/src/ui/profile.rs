@@ -1775,6 +1775,10 @@ impl RustCord {
                     }
                 }
                 None => {}
+                // Discord's card says nothing when the profile can't be had:
+                // a 404 (someone you no longer share a server with, a deleted
+                // account) or a webhook (empty), just what's known shows.
+                Some(Err(e)) if e.is_empty() || e.contains("404") => {}
                 Some(Err(e)) => {
                     ui.label(RichText::new(crate::i18n::trf("Couldn't load the full profile: {error}", &[("error", &e)])).size(12.0).color(t.text_muted));
                 }
@@ -3348,7 +3352,9 @@ impl RustCord {
 
     /// The full profile, opened on a given tab (`TAB_*`).
     pub fn open_full_profile_on(&mut self, user: User, guild: Option<Id>, tab: u8) {
-        self.want_profile(user.id, guild);
+        if !self.webhook_profile(&user, guild) {
+            self.want_profile(user.id, guild);
+        }
         self.tag_picker = None;
         self.full_profile = Some(crate::features::FullProfile { user, guild, tab, opened_frame: self.ctx.cumulative_pass_nr() });
     }

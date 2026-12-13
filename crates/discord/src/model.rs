@@ -272,6 +272,8 @@ pub struct ClientStatus {
     pub mobile: Option<String>,
     pub web: Option<String>,
     pub embedded: Option<String>,
+    /// A VR headset (Discord's Meta Quest app).
+    pub vr: Option<String>,
 }
 
 impl Presence {

@@ -35,6 +35,11 @@ impl RustCord {
         let zoom_id = egui::Id::new("media_viewer_zoom");
         let mut zoom = ctx.data(|d| d.get_temp::<(String, f32)>(zoom_id)).filter(|(link, _)| *link == v.link).map_or(0.0, |z| z.1);
         let was_zoomed = zoom > 0.0;
+        // The right-click menu (Copy Image, Save Image, …) while it's open:
+        // clicks and Esc go to it, not to the viewer.
+        let menu_id = egui::Id::new("media_viewer_menu");
+        let menu_open = ctx.data(|d| d.get_temp::<egui::Pos2>(menu_id)).is_some();
+        let esc = esc && !menu_open;
         let mut close = esc && !was_zoomed;
         let mut copied = false;
         let max = vec2(screen.width() * 0.86, screen.height() * 0.8);
@@ -53,7 +58,7 @@ impl RustCord {
             let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(220));
             let Some(fitted) = fitted.filter(|_| was_zoomed) else {
-                close |= resp.clicked();
+                close |= resp.clicked() && !menu_open;
                 return;
             };
             // Zoomed: the picture fills this layer and slides under the
@@ -76,13 +81,18 @@ impl RustCord {
             };
             let min = pos2(place(size.x, screen.left(), screen.right(), at.x), place(size.y, screen.top(), screen.bottom(), at.y));
             egui::Image::new(uri.clone()).paint_at(ui, Rect::from_min_size(min, size));
-            if resp.clicked() || esc {
+            if (resp.clicked() && !menu_open) || esc {
                 zoom = 0.0;
+            }
+            if resp.secondary_clicked() {
+                let at = resp.interact_pointer_pos().unwrap_or(screen.center());
+                ui.ctx().data_mut(|d| d.insert_temp(menu_id, at));
             }
             resp.on_hover_cursor(egui::CursorIcon::ZoomOut);
         });
         if was_zoomed {
             ctx.data_mut(|d| d.insert_temp(zoom_id, (v.link.clone(), zoom)));
+            self.media_viewer_menu(ctx, &v, menu_open);
             return;
         }
         egui::Area::new(egui::Id::new("media_viewer")).order(Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, -10.0)).show(ctx, |ui| {
@@ -94,9 +104,13 @@ impl RustCord {
                         let scale = (max.x / n.x).min(max.y / n.y).min(1.0);
                         let size = n * scale;
                         let picture = ui.add(egui::Image::new(uri.clone()).fit_to_exact_size(size).rounding(6.0).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::ZoomIn);
-                        if picture.clicked() {
+                        if picture.clicked() && !menu_open {
                             // To its real size when that's a good deal bigger, else twice as big.
                             zoom = (1.0 / scale).clamp(2.0, 6.0);
+                        }
+                        if picture.secondary_clicked() {
+                            let at = picture.interact_pointer_pos().unwrap_or(picture.rect.center());
+                            ui.ctx().data_mut(|d| d.insert_temp(menu_id, at));
                         }
                         size.x
                     }
@@ -139,11 +153,52 @@ impl RustCord {
             });
         });
         ctx.data_mut(|d| d.insert_temp(zoom_id, (v.link.clone(), zoom)));
+        self.media_viewer_menu(ctx, &v, menu_open);
         if copied {
             self.toast(crate::i18n::tr("Link copied."), false);
         }
         if close {
             self.viewer = None;
+        }
+    }
+
+    /// The viewer's right-click menu, as Discord's: Copy Image and Save Image
+    /// (Save Video for a clip), then Copy Media Link and Open Media Link.
+    /// `was_open`: it was open before this frame (a click outside closes it).
+    fn media_viewer_menu(&mut self, ctx: &egui::Context, v: &crate::features::MediaView, was_open: bool) {
+        let menu_id = egui::Id::new("media_viewer_menu");
+        let Some(at) = ctx.data(|d| d.get_temp::<egui::Pos2>(menu_id)) else { return };
+        let t = self.theme.clone();
+        let video = super::is_video_link(&v.link);
+        let mut chosen = false;
+        let area = egui::Area::new(menu_id).order(Order::Tooltip).fixed_pos(at).constrain(true).show(ctx, |ui| {
+            ui.ctx().move_to_top(ui.layer_id());
+            super::ctx_menu_frame(&t).show(ui, |ui| {
+                ui.set_width(188.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if !video && super::ctx_row(ui, &t, Some(crate::style::icon::COPY), crate::i18n::tr("Copy Image"), None, false, true).clicked() {
+                    crate::media_copy::request(&v.image, crate::media_copy::Kind::Copy);
+                    chosen = true;
+                }
+                let save = if video { "Save Video" } else { "Save Image" };
+                if super::ctx_row(ui, &t, Some(crate::style::icon::DOWNLOAD), crate::i18n::tr(save), None, false, true).clicked() {
+                    crate::media_copy::request(if video { &v.link } else { &v.image }, crate::media_copy::Kind::Save);
+                    chosen = true;
+                }
+                super::ctx_separator(ui, &t);
+                if super::ctx_row(ui, &t, Some(crate::style::icon::LINK), crate::i18n::tr("Copy Media Link"), None, false, true).clicked() {
+                    ui.ctx().copy_text(v.link.clone());
+                    chosen = true;
+                }
+                if super::ctx_row(ui, &t, Some(crate::style::icon::OPEN_EXTERNAL), crate::i18n::tr("Open Media Link"), None, false, true).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(&v.link));
+                    chosen = true;
+                }
+            });
+        });
+        let clicked_away = was_open && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p)));
+        if chosen || clicked_away || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            ctx.data_mut(|d| d.remove::<egui::Pos2>(menu_id));
         }
     }
 

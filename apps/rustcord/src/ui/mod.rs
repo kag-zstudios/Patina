@@ -1435,6 +1435,11 @@ pub fn claim_menu_media(ctx: &egui::Context) {
     });
 }
 
+/// Whether a media link is a video file (its extension, before any query).
+pub fn is_video_link(link: &str) -> bool {
+    crate::video_player::is_video(link.split(['?', '#']).next().unwrap_or(link), None)
+}
+
 /// The open message menu's picture: (file, link).
 pub fn menu_media(ctx: &egui::Context) -> Option<(String, String)> {
     ctx.data(|d| d.get_temp(egui::Id::new(MENU_MEDIA)))
@@ -2476,13 +2481,16 @@ pub fn paint_status_dot(ui: &Ui, center: egui::Pos2, r: f32, status: &str, ring:
     }
 }
 
-fn active_platforms(client: &discord::model::ClientStatus) -> Vec<(u8, &'static str, &str)> {
+/// The platforms someone is on, as PlatformIndicators lists them: (icon,
+/// tooltip, status).
+fn active_platforms(client: &discord::model::ClientStatus) -> Vec<(Platform, &'static str, &str)> {
     let mut out = Vec::new();
     for (kind, label, status) in [
-        (0u8, "Desktop", client.desktop.as_deref()),
-        (1u8, "Mobile", client.mobile.as_deref()),
-        (2u8, "Web", client.web.as_deref()),
-        (3u8, "Console", client.embedded.as_deref()),
+        (Platform::Desktop, "Desktop", client.desktop.as_deref()),
+        (Platform::Mobile, "Mobile", client.mobile.as_deref()),
+        (Platform::Web, "Web", client.web.as_deref()),
+        (Platform::Embedded, "Embedded (Console or Game)", client.embedded.as_deref()),
+        (Platform::Vr, "VR", client.vr.as_deref()),
     ] {
         if let Some(st) = status.filter(|s| *s != "offline" && !s.is_empty()) {
             out.push((kind, label, st));
@@ -2491,98 +2499,68 @@ fn active_platforms(client: &discord::model::ClientStatus) -> Vec<(u8, &'static 
     out
 }
 
-fn paint_platform_icon(p: &egui::Painter, rect: Rect, kind: u8, color: Color32) {
-    let c = rect.center();
-    let s = Stroke::new(1.3_f32, color);
-    match kind {
-        // Desktop monitor.
-        0 => {
-            let screen = Rect::from_center_size(pos2(c.x, c.y - 1.2), vec2(10.0, 7.0));
-            p.rect_stroke(screen, 1.5, s);
-            p.line_segment([pos2(c.x, screen.bottom()), pos2(c.x, screen.bottom() + 2.0)], s);
-            p.line_segment([pos2(c.x - 2.8, screen.bottom() + 2.0), pos2(c.x + 2.8, screen.bottom() + 2.0)], s);
-        }
-        // Mobile phone.
-        1 => {
-            let body = Rect::from_center_size(c, vec2(6.5, 10.5));
-            p.rect_stroke(body, 1.5, s);
-            p.circle_filled(pos2(c.x, body.bottom() - 1.8), 0.75, color);
-        }
-        // Web globe.
-        2 => {
-            let r = 4.8;
-            p.circle_stroke(c, r, s);
-            p.line_segment([pos2(c.x - r, c.y), pos2(c.x + r, c.y)], s);
-            p.line_segment([pos2(c.x, c.y - r), pos2(c.x, c.y + r)], s);
-        }
-        // Console controller.
-        _ => {
-            let body = Rect::from_center_size(c, vec2(10.5, 6.5));
-            p.rect_stroke(body, 2.5, s);
-            p.circle_filled(pos2(c.x - 2.3, c.y), 0.85, color);
-            p.circle_filled(pos2(c.x + 2.3, c.y - 0.7), 0.7, color);
-            p.circle_filled(pos2(c.x + 2.3, c.y + 0.9), 0.7, color);
-        }
+#[derive(Clone, Copy, PartialEq)]
+enum Platform {
+    Desktop,
+    Mobile,
+    Web,
+    Embedded,
+    Vr,
+}
+
+impl Platform {
+    /// The icon (filled, white: tinted with the status colour) and its size
+    /// as PlatformIndicators draws it: 20 px, the phone 17 px, 3 px less
+    /// where it's small (member list).
+    fn icon(self, small: bool) -> (egui::ImageSource<'static>, egui::Vec2) {
+        let (uri, bytes, size): (&str, &'static [u8], egui::Vec2) = match self {
+            Platform::Desktop => ("bytes://platform-desktop.svg", include_bytes!("../../assets/platform/desktop.svg"), vec2(20.0, 20.0)),
+            Platform::Web => ("bytes://platform-web.svg", include_bytes!("../../assets/platform/web.svg"), vec2(20.0, 20.0)),
+            Platform::Mobile => ("bytes://platform-mobile.svg", include_bytes!("../../assets/platform/mobile.svg"), vec2(17.0, 17.0)),
+            Platform::Embedded => ("bytes://platform-embedded.svg", include_bytes!("../../assets/platform/embedded.svg"), vec2(20.0, 20.0)),
+            Platform::Vr => ("bytes://platform-vr.svg", include_bytes!("../../assets/platform/vr.svg"), vec2(20.0, 20.0)),
+        };
+        let size = if small { size - vec2(3.0, 3.0) } else { size };
+        (egui::ImageSource::Bytes { uri: uri.into(), bytes: egui::load::Bytes::Static(bytes) }, size)
     }
 }
 
-/// Paints active platform icons at `(x, y)` inside an existing painter and returns width used.
-pub(crate) fn paint_platform_indicators(
-    ui: &Ui,
-    painter: &egui::Painter,
-    x: f32,
-    y: f32,
-    client: &discord::model::ClientStatus,
-    color_by_status: bool,
-    muted: Color32,
-    resp: &Response,
-) -> f32 {
-    let active = active_platforms(client);
-    if active.is_empty() {
-        return 0.0;
-    }
-    const SIZE: f32 = 12.0;
-    const GAP: f32 = 3.0;
-    let total_w = active.len() as f32 * SIZE + (active.len().saturating_sub(1)) as f32 * GAP;
-    let strip = Rect::from_min_size(pos2(x, y - SIZE / 2.0), vec2(total_w, SIZE));
+/// Lays out and paints the icons from `x`, centred on `y`, 2 px apart, each
+/// in its status colour with its platform's name on hover. Returns the width.
+fn paint_platforms(ui: &Ui, x: f32, y: f32, client: &discord::model::ClientStatus, small: bool, resp: &Response) -> f32 {
+    const GAP: f32 = 2.0;
     let mut cx = x;
-    for &(kind, _, st) in &active {
-        let r = Rect::from_min_size(pos2(cx, y - SIZE / 2.0), vec2(SIZE, SIZE));
-        let col = if color_by_status { status_color(st) } else { muted };
-        paint_platform_icon(painter, r, kind, col);
-        cx += SIZE + GAP;
+    for (i, &(kind, name, st)) in active_platforms(client).iter().enumerate() {
+        if i > 0 {
+            cx += GAP;
+        }
+        let (src, size) = kind.icon(small);
+        // (An SVG's box: the phone's taller viewBox fits inside it, centred.)
+        let r = Rect::from_min_size(pos2(cx, y - size.y / 2.0), size);
+        egui::Image::new(src).tint(status_color(st)).fit_to_exact_size(size).paint_at(ui, r);
+        if ui.rect_contains_pointer(r) {
+            resp.clone().on_hover_text(crate::i18n::tr(name));
+        }
+        cx = r.right();
     }
-    if ui.rect_contains_pointer(strip) {
-        let tip = active.iter().map(|(_, name, st)| format!("{name}: {st}")).collect::<Vec<_>>().join(" · ");
-        resp.clone().on_hover_text(tip);
-    }
-    total_w
+    cx - x
 }
 
-/// Inline platform icons for `ui.horizontal` message headers.
-pub(crate) fn platform_indicators_ui(
-    ui: &mut Ui,
-    client: &discord::model::ClientStatus,
-    color_by_status: bool,
-    muted: Color32,
-) {
+/// Paints active platform icons at `(x, y)` (PlatformIndicators' small size,
+/// for lists) and returns the width used.
+pub(crate) fn paint_platform_indicators(ui: &Ui, x: f32, y: f32, client: &discord::model::ClientStatus, resp: &Response) -> f32 {
+    paint_platforms(ui, x, y, client, true, resp)
+}
+
+/// Inline platform icons for `ui.horizontal` message headers (full size).
+pub(crate) fn platform_indicators_ui(ui: &mut Ui, client: &discord::model::ClientStatus) {
     let active = active_platforms(client);
     if active.is_empty() {
         return;
     }
-    const SIZE: f32 = 12.0;
-    const GAP: f32 = 3.0;
-    let total_w = active.len() as f32 * SIZE + (active.len().saturating_sub(1)) as f32 * GAP;
-    let (strip, resp) = ui.allocate_exact_size(vec2(total_w, SIZE), Sense::hover());
-    let mut cx = strip.left();
-    for &(kind, _, st) in &active {
-        let r = Rect::from_min_size(pos2(cx, strip.center().y - SIZE / 2.0), vec2(SIZE, SIZE));
-        let col = if color_by_status { status_color(st) } else { muted };
-        paint_platform_icon(ui.painter(), r, kind, col);
-        cx += SIZE + GAP;
-    }
-    let tip = active.iter().map(|(_, name, st)| format!("{name}: {st}")).collect::<Vec<_>>().join(" · ");
-    resp.on_hover_text(tip);
+    let w: f32 = active.iter().map(|(k, _, _)| k.icon(false).1.x).sum::<f32>() + (active.len() - 1) as f32 * 2.0;
+    let (strip, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+    paint_platforms(ui, strip.left(), strip.center().y, client, false, &resp);
 }
 
 /// Server-icon text for guilds without an icon: "Rust Lounge" → "RL".

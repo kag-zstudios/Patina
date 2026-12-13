@@ -184,6 +184,9 @@ pub struct RustCord {
     pub channel_scroll_restored: HashSet<Option<Id>>,
     /// A list still being put back: (list, offset, since when).
     pub channel_scroll_pending: Option<(Option<Id>, f32, Instant)>,
+    /// The unread channel the "New Unreads" pill was clicked for: the channel
+    /// list scrolls to its row (animated) when it's next drawn.
+    pub unread_jump: Option<Id>,
     /// Folded categories, kept in nav.json and, like Discord, on the account
     /// (`ui::user_guild_settings`); also Favourites folders opened or folded
     /// here (`Id(!id)` = opened).
@@ -356,6 +359,10 @@ pub struct RustCord {
     pub group_adds: Vec<Id>,
     /// How many 100-member windows RustCord has subscribed to, per channel.
     pub member_windows: HashMap<Id, usize>,
+    /// Threads' own member lists (a forum post shows only its members), from
+    /// `/thread-members`, and when they were asked for. None: Discord refused,
+    /// the parent channel's list shows instead.
+    pub thread_member_lists: HashMap<Id, (Option<crate::store::MemberList>, Instant)>,
     /// Pinned messages popout: (channel, anchor, loaded result).
     pub pins: Option<(Id, Pos2, Option<Result<Vec<Message>, String>>)>,
     /// Frame the pins popout opened on (so that click doesn't close it).
@@ -445,6 +452,9 @@ pub struct RustCord {
     /// their way, by tag.
     pub who_reacted: HashMap<(Id, u64), rencord::plugins::who_reacted::Reactors>,
     pub who_reacted_wanted: HashMap<String, ((Id, u64), u32)>,
+    /// After the saved-messages list failed to load: not asked again before
+    /// this (the menu asked every frame it was open, 429 after 429).
+    pub saved_messages_retry_at: Option<Instant>,
     /// Rencord's PreviewMessage: a draft shown as a message only you can
     /// see, under its chat's last message. Never sent.
     pub message_preview: Option<Message>,
@@ -805,6 +815,7 @@ impl RustCord {
             channel_scroll: nav.as_ref().map(|n| n.channel_scroll.iter().copied().collect()).unwrap_or_default(),
             channel_scroll_restored: HashSet::new(),
             channel_scroll_pending: None,
+            unread_jump: None,
             collapsed: nav.as_ref().map(|n| n.collapsed.iter().copied().collect()).unwrap_or_default(),
             collapsed_synced: HashSet::new(),
             fold_save_at: None,
@@ -886,6 +897,7 @@ impl RustCord {
             group_leave: None,
             group_adds: Vec::new(),
             member_windows: HashMap::new(),
+            thread_member_lists: HashMap::new(),
             pins: None,
             pins_opened: 0,
             pin_confirm: None,
@@ -934,6 +946,7 @@ impl RustCord {
             reactions_dialog: None,
             who_reacted: HashMap::new(),
             who_reacted_wanted: HashMap::new(),
+            saved_messages_retry_at: None,
             message_preview: None,
             viewer: None,
             guild_profiles: HashMap::new(),
@@ -3604,7 +3617,7 @@ impl RustCord {
 
     /// History has no member objects: ask the gateway for the authors' roles
     /// and nicknames (name colours, like Discord).
-    fn request_unknown_members(&mut self, channel: Id, msgs: &[Message]) {
+    pub(crate) fn request_unknown_members(&mut self, channel: Id, msgs: &[Message]) {
         let Some(guild) = self.store.channels.get(&channel).and_then(|c| c.guild_id) else { return };
         let users = self.store.unknown_members(guild, msgs);
         for chunk in users.chunks(100) {
@@ -3987,6 +4000,9 @@ impl RustCord {
         if tag == "saved-messages" {
             if let Some(Err(_)) = self.api_results.get(tag) {
                 self.api_results.remove(tag);
+                self.saved_messages_retry_at = Some(Instant::now() + std::time::Duration::from_secs(60));
+            } else {
+                self.saved_messages_retry_at = None;
             }
             return;
         }

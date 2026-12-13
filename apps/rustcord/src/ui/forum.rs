@@ -268,6 +268,8 @@ struct Card<'a> {
     preview: Option<Option<(String, String)>>,
     /// The author's picture, for the gallery card.
     avatar: Option<String>,
+    /// The author's role colour, as Discord colours their name on the card.
+    author_color: Option<Color32>,
     thumb: Option<String>,
     /// The first message's leading reaction: picture and count.
     reaction: Option<(Option<String>, u32, bool)>,
@@ -366,9 +368,9 @@ fn post_card(ui: &mut Ui, t: &Theme, c: &Card) -> Response {
     match &c.preview {
         None => {}
         Some(Some((author, text))) => {
-            let label = if text.is_empty() { author.clone() } else { format!("{author}:") };
-            let r = super::paint_text_emoji(ui, &clip, pos2(left, y + 9.0), &label, strong(14.0), dim);
+            let mut r = super::paint_text_emoji(ui, &clip, pos2(left, y + 9.0), author, strong(14.0), c.author_color.unwrap_or(dim));
             if !text.is_empty() {
+                r = clip.text(pos2(r.right(), y + 9.0), Align2::LEFT_CENTER, ":", strong(14.0), dim);
                 let font = medium(14.0);
                 let text = super::elide_text_emoji(ui, text, &font, right - r.right() - 4.0);
                 super::paint_text_emoji(ui, &clip, pos2(r.right() + 4.0, y + 9.0), &text, font, dim);
@@ -431,7 +433,7 @@ fn grid_card(ui: &mut Ui, t: &Theme, c: &Card, w: f32) -> Response {
         let av = Rect::from_min_size(pos2(x, y + 1.0), vec2(16.0, 16.0));
         super::paint_avatar(ui, av, c.avatar.clone(), &name);
         x = av.right() + 6.0;
-        let r = clip.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, &name, strong(14.0), t.header_primary);
+        let r = super::paint_text_emoji(ui, &clip, pos2(x, y + 9.0), &name, strong(14.0), c.author_color.unwrap_or(t.header_primary));
         x = r.right() + 8.0;
     }
     clip.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, &c.posted, FontId::proportional(12.0), t.text_normal);
@@ -589,10 +591,18 @@ impl RustCord {
             self.store.upsert_channel(t);
             ids.extend(Id::from_value(&t["id"]));
         }
+        let mut first = Vec::new();
         for m in v["first_messages"].as_array().into_iter().flatten() {
             if let Ok(m) = Message::deserialize(m) {
-                self.forum.first.insert(m.channel_id, m);
+                first.push(m);
             }
+        }
+        // The authors' roles, for their name colours on the cards.
+        if let Some(post) = first.first().map(|m| m.channel_id) {
+            self.request_unknown_members(post, &first);
+        }
+        for m in first {
+            self.forum.first.insert(m.channel_id, m);
         }
         self.forum.listed.extend(ids.iter().copied());
         (ids, v["has_more"].as_bool().unwrap_or(false))
@@ -785,6 +795,7 @@ impl RustCord {
                 None => None,
             },
             avatar: first.map(|m| m.author.avatar_or_default(48)),
+            author_color: first.map(|m| self.name_color(m)).filter(|c| *c != self.theme.header_primary),
             thumb: first.and_then(|m| thumbnail(m, thumb_px)),
             reaction: first.and_then(|m| leading_reaction(forum, m)),
             messages: post.message_count.unwrap_or(0),
