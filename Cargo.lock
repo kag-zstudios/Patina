@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "discord"
-version = "0.4.48"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5186,7 +5186,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "patina"
-version = "0.4.48"
+version = "0.0.1"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -5240,7 +5240,7 @@ dependencies = [
 
 [[package]]
 name = "patina-setup"
-version = "0.4.48"
+version = "0.0.1"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",
@@ -5440,7 +5440,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugins"
-version = "0.4.48"
+version = "0.0.1"
 dependencies = [
  "chrono",
  "discord",

@@ -40,7 +40,7 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 Everything is on the [Releases](https://github.com/kag-zstudios/Patina/releases) page.
 Only download Patina from there.
 
-Releases from 0.4.48 on can't be changed once published and come with GitHub's release
+Releases can't be changed once published and come with GitHub's release
 attestation, so with the [GitHub CLI](https://cli.github.com) you can check that a file is
 exactly the one published here:
 
