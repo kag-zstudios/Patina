@@ -947,9 +947,15 @@ impl Http {
         Ok(())
     }
 
-    /// Unlock a post that is locked but still open.
-    pub async fn unlock_thread(&self, thread: Id) -> Result<()> {
-        self.request(Method::PATCH, &format!("/channels/{thread}"), Some(json!({ "locked": false }))).await?;
+    /// Lock a post (only moderators may reply) or unlock it.
+    pub async fn set_thread_locked(&self, thread: Id, locked: bool) -> Result<()> {
+        self.request(Method::PATCH, &format!("/channels/{thread}"), Some(json!({ "locked": locked }))).await?;
+        Ok(())
+    }
+
+    /// A post's flags (pinned is 1 << 1; a forum keeps one pinned post).
+    pub async fn set_thread_flags(&self, thread: Id, flags: u32) -> Result<()> {
+        self.request(Method::PATCH, &format!("/channels/{thread}"), Some(json!({ "flags": flags }))).await?;
         Ok(())
     }
 

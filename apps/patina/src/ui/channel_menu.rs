@@ -163,7 +163,7 @@ impl Patina {
             let listed = self.store.channel_flags.get(&cat.id).is_some_and(|f| f & GuildNotify::CHANNEL_OPT_IN != 0);
             list.push(item(None, crate::i18n::tr(if listed { "Remove from Channel List" } else { "Add to Channel List" }), ChannelAct::ChannelList(!listed)));
         }
-        list.push(Row::Check { glyph: None, label: crate::i18n::tr("Collapse Category").into(), on: self.collapsed.contains(&cat.id), act: ChannelAct::Collapse });
+        list.push(Row::Check { pic: None, glyph: None, label: crate::i18n::tr("Collapse Category").into(), on: self.collapsed.contains(&cat.id), act: ChannelAct::Collapse });
         // Gone once every category is folded.
         if !categories.iter().all(|c| self.collapsed.contains(c)) {
             list.push(item(None, crate::i18n::tr("Collapse All Categories"), ChannelAct::CollapseAll));

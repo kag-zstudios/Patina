@@ -1997,11 +1997,9 @@ impl Patina {
                             let forum = self.store.channels.get(&post).and_then(|c| c.parent_id);
                             self.select_channel(forum);
                         }
-                        // A closed, deleted or re-tagged post changes the open
-                        // forum's list: ask for it afresh next frame.
-                        if matches!(kind, ForumPostKind::Closed(_) | ForumPostKind::Deleted | ForumPostKind::Tags(_)) && self.forum.channel.is_some() {
-                            self.forum.channel = None;
-                        }
+                        // The open forum's list moves the post itself (the
+                        // gateway brings its new state): no need to fetch it all again.
+                        self.forum.post_changed(post, &kind);
                         self.toast(crate::i18n::tr(&message), false);
                     }
                     Err(e) => self.toast(crate::i18n::trf("Couldn't update the post: {e}", &[("e", &e)]), true),

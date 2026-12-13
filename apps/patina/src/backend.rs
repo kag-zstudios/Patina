@@ -23,8 +23,10 @@ pub enum SpotifyRequest {
 pub enum ForumPostKind {
     /// Close it (archived and locked, no new replies), or reopen it.
     Closed(bool),
-    /// Unlock a post that is locked but still open.
-    Unlocked,
+    /// Lock the post (only moderators may reply) or unlock it.
+    Locked(bool),
+    /// Pin the post at the top of its forum, or unpin it: its new flags.
+    Pinned { on: bool, flags: u32 },
     /// The forum tags the post carries.
     Tags(Vec<Id>),
     /// Delete the post.
@@ -1080,7 +1082,8 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                             .set_thread_closed(post, *closed)
                             .await
                             .map(|()| if *closed { "Post closed." } else { "Post reopened." }),
-                        ForumPostKind::Unlocked => http.unlock_thread(post).await.map(|()| "Post unlocked."),
+                        ForumPostKind::Locked(on) => http.set_thread_locked(post, *on).await.map(|()| if *on { "Post locked." } else { "Post unlocked." }),
+                        ForumPostKind::Pinned { on, flags } => http.set_thread_flags(post, *flags).await.map(|()| if *on { "Post pinned." } else { "Post unpinned." }),
                         ForumPostKind::Tags(tags) => http.set_thread_tags(post, tags).await.map(|()| "Tags updated."),
                         ForumPostKind::Deleted => http.delete_thread(post).await.map(|()| "Post deleted."),
                         ForumPostKind::Followed(on) => http

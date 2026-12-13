@@ -131,7 +131,8 @@ const DEFAULT_FOLDER_COLOR: u32 = 0x5865f2;
 /// beside their row while hovered. `sub` is a muted second line.
 pub(super) enum Row<A = GuildAct> {
     Item { glyph: Option<&'static str>, label: String, sub: Option<String>, act: A, danger: bool, enabled: bool },
-    Check { glyph: Option<&'static str>, label: String, on: bool, act: A },
+    /// `pic`: a picture in the icon's place (a forum tag's emoji).
+    Check { glyph: Option<&'static str>, pic: Option<String>, label: String, on: bool, act: A },
     Radio { label: String, sub: Option<String>, on: bool, act: A },
     Sub { glyph: Option<&'static str>, label: String, sub: Option<String>, rows: Vec<Row<A>> },
     Sep,
@@ -309,9 +310,9 @@ impl Patina {
             rows.push(Row::Sub { glyph: None, label: "Mute Server".into(), sub: None, rows: MUTE_TIMES.iter().map(|(s, l)| item(None, l, GuildAct::Mute(*s))).collect() });
         }
         rows.push(Row::Sub { glyph: None, label: "Notification Settings".into(), sub: Some(level_label(level).into()), rows: notify_rows(&n, level) });
-        rows.push(Row::Check { glyph: None, label: "Hide Muted Channels".into(), on: self.store.hide_muted.contains(&g), act: GuildAct::HideMuted });
+        rows.push(Row::Check { pic: None, glyph: None, label: "Hide Muted Channels".into(), on: self.store.hide_muted.contains(&g), act: GuildAct::HideMuted });
         if community {
-            rows.push(Row::Check { glyph: None, label: "Show All Channels".into(), on: n.flags & GuildNotify::OPT_IN_CHANNELS_ON == 0, act: GuildAct::ShowAllChannels });
+            rows.push(Row::Check { pic: None, glyph: None, label: "Show All Channels".into(), on: n.flags & GuildNotify::OPT_IN_CHANNELS_ON == 0, act: GuildAct::ShowAllChannels });
         }
         rows.push(Row::Sep);
         let pages = self.server_settings_pages(g);
@@ -646,7 +647,7 @@ impl Patina {
         self.channel_menu_ui(ctx);
         self.forum_post_menu_ui(ctx);
         self.folder_dialog_ui(ctx);
-        for tag in ["gm:move", "gm:ack", "gm:privacy", "gm:raid", "gm:incident", "gm:pause_forever"] {
+        for tag in ["gm:move", "gm:fav", "gm:ack", "gm:privacy", "gm:raid", "gm:incident", "gm:pause_forever"] {
             match self.api_take(tag) {
                 Some(Err(e)) => self.toast(format!("{}: {e}", crate::i18n::tr(failure(tag))), true),
                 Some(Ok(v)) if tag == "gm:incident" => {
@@ -1155,6 +1156,7 @@ fn dialog_guild(d: &GuildDialog) -> Id {
 fn failure(tag: &str) -> &'static str {
     match tag {
         "gm:move" => "Couldn't save your server list",
+        "gm:fav" => "Couldn't save your Favorites",
         "gm:ack" => "Couldn't mark the server as read",
         "gm:privacy" => "Couldn't save the privacy setting",
         "gm:raid" => "Couldn't report the raid",
@@ -1204,12 +1206,12 @@ fn notify_rows(n: &GuildNotify, level: u8) -> Vec<Row> {
         .map(|(v, l)| Row::Radio { label: (*l).into(), sub: None, on: level == *v, act: GuildAct::Notify(*v) })
         .collect();
     rows.push(Row::Sep);
-    rows.push(Row::Check { glyph: None, label: "Suppress @everyone and @here".into(), on: n.suppress_everyone, act: GuildAct::SuppressEveryone });
-    rows.push(Row::Check { glyph: None, label: "Suppress All Role @mentions".into(), on: n.suppress_roles, act: GuildAct::SuppressRoles });
-    rows.push(Row::Check { glyph: None, label: "Suppress Highlights".into(), on: n.highlights == 1, act: GuildAct::Highlights });
-    rows.push(Row::Check { glyph: None, label: "Mute New Events".into(), on: n.mute_events, act: GuildAct::MuteEvents });
+    rows.push(Row::Check { pic: None, glyph: None, label: "Suppress @everyone and @here".into(), on: n.suppress_everyone, act: GuildAct::SuppressEveryone });
+    rows.push(Row::Check { pic: None, glyph: None, label: "Suppress All Role @mentions".into(), on: n.suppress_roles, act: GuildAct::SuppressRoles });
+    rows.push(Row::Check { pic: None, glyph: None, label: "Suppress Highlights".into(), on: n.highlights == 1, act: GuildAct::Highlights });
+    rows.push(Row::Check { pic: None, glyph: None, label: "Mute New Events".into(), on: n.mute_events, act: GuildAct::MuteEvents });
     rows.push(Row::Sep);
-    rows.push(Row::Check { glyph: None, label: "Mobile Push Notifications".into(), on: n.mobile_push, act: GuildAct::MobilePush });
+    rows.push(Row::Check { pic: None, glyph: None, label: "Mobile Push Notifications".into(), on: n.mobile_push, act: GuildAct::MobilePush });
     rows
 }
 
@@ -1243,8 +1245,13 @@ pub(super) fn draw_menu<A: Copy>(ctx: &egui::Context, t: &Theme, id: egui::Id, a
                             *picked = Some(*act);
                         }
                     }
-                    Row::Check { glyph, label, on, act } => {
-                        let resp = super::ctx_row(ui, t, *glyph, label, Some(super::CTX_CONTROL), false, true);
+                    Row::Check { glyph, pic, label, on, act } => {
+                        // (An empty glyph keeps the icon's room for the picture.)
+                        let resp = super::ctx_row(ui, t, if pic.is_some() { Some("") } else { *glyph }, label, Some(super::CTX_CONTROL), false, true);
+                        if let Some(url) = pic {
+                            let slot = Rect::from_center_size(pos2(resp.rect.left() + 18.0, resp.rect.center().y), vec2(18.0, 18.0));
+                            egui::Image::new(url.as_str()).fit_to_exact_size(slot.size()).paint_at(ui, slot);
+                        }
                         paint_check(ui, t, Rect::from_center_size(pos2(resp.rect.right() - 18.0, resp.rect.center().y), vec2(20.0, 20.0)), *on);
                         if resp.hovered() {
                             hovered_row = Some(i);
@@ -1317,7 +1324,8 @@ fn menu_width<A>(ctx: &egui::Context, rows: &[Row<A>]) -> f32 {
         .iter()
         .map(|r| match r {
             Row::Item { glyph, label, .. } => text(label) + icon(glyph),
-            Row::Check { glyph, label, .. } | Row::Sub { glyph, label, .. } => text(label) + 28.0 + icon(glyph),
+            Row::Check { glyph, pic, label, .. } => text(label) + 28.0 + if pic.is_some() { 28.0 } else { icon(glyph) },
+            Row::Sub { glyph, label, .. } => text(label) + 28.0 + icon(glyph),
             Row::Radio { label, .. } => text(label) + 28.0,
             Row::Sep => 0.0,
         })

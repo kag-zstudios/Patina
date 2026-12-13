@@ -43,9 +43,15 @@ const SETUP_DAYS: u64 = 15;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum ForumPostAct {
     MarkRead,
+    /// Add to your Favourites, or take it out.
+    Favorite(bool),
     /// Close (archive and lock) or reopen the post.
     Closed(bool),
-    Unlock,
+    /// Lock (only moderators may reply) or unlock.
+    Locked(bool),
+    /// The post's settings (name, slowmode, tags…).
+    Edit,
+    Pinned(bool),
     /// Add or take one of the forum's tags.
     ToggleTag(Id),
     CopyLink,
@@ -56,6 +62,33 @@ enum ForumPostAct {
     Delete,
     Followed(bool),
     CopyId,
+}
+
+impl ForumState {
+    /// A post you changed from its menu: move it in the open list (the
+    /// gateway brings its new state) rather than fetching the list again.
+    pub fn post_changed(&mut self, post: Id, kind: &crate::backend::ForumPostKind) {
+        use crate::backend::ForumPostKind;
+        match kind {
+            ForumPostKind::Closed(true) => {
+                self.active.retain(|p| *p != post);
+                if !self.posts.contains(&post) {
+                    self.posts.insert(0, post);
+                }
+            }
+            ForumPostKind::Closed(false) => {
+                self.posts.retain(|p| *p != post);
+                if !self.active.contains(&post) {
+                    self.active.push(post);
+                }
+            }
+            ForumPostKind::Deleted => {
+                self.active.retain(|p| *p != post);
+                self.posts.retain(|p| *p != post);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn strong(size: f32) -> FontId {
@@ -890,6 +923,12 @@ impl Patina {
         let following = self.store.joined_threads.contains(&post.id);
         let unread = self.store.is_unread(post.id);
 
+        let mine = post.owner_id.is_some() && post.owner_id == self.store.me_id();
+        let pinned = post.flags & Channel::FLAG_PINNED != 0;
+        let favorite = self.store.favorite_channels().iter().any(|f| f.id == post.id && !f.category);
+
+        // Discord's order: Mark As Read | Favourites | Follow, Close, Lock,
+        // Edit, Edit Tags, Copy Link | Mute, Notifications | Pin, Delete | ID.
         let mut rows = vec![Row::Item {
             glyph: None,
             label: crate::i18n::tr("Mark As Read").into(),
@@ -899,26 +938,28 @@ impl Patina {
             enabled: unread,
         }];
         rows.push(Row::Sep);
-        if manage {
-            rows.push(Row::Item {
-                glyph: None,
-                label: crate::i18n::tr(if archived { "Reopen Post" } else { "Close Post" }).into(),
-                sub: None,
-                act: ForumPostAct::Closed(!archived),
-                danger: false,
-                enabled: true,
-            });
-            if locked {
-                rows.push(item(None, crate::i18n::tr("Unlock post"), ForumPostAct::Unlock));
-            }
+        if !self.account_proto.is_empty() {
+            let label = if favorite { "Remove from Favorites" } else { "Add to Favorites" };
+            rows.push(item(Some(icon::STAR), crate::i18n::tr(label), ForumPostAct::Favorite(!favorite)));
+            rows.push(Row::Sep);
         }
-        // Edit Tags: the forum's tags, the ones this post carries checked.
-        if let (Some(forum), true) = (forum, manage) {
+        rows.push(item(None, crate::i18n::tr(if following { "Unfollow Post" } else { "Follow Post" }), ForumPostAct::Followed(!following)));
+        if manage || mine {
+            rows.push(item(None, crate::i18n::tr(if archived { "Reopen Post" } else { "Close Post" }), ForumPostAct::Closed(!archived)));
+        }
+        if manage {
+            rows.push(item(None, crate::i18n::tr(if locked { "Unlock Post" } else { "Lock Post" }), ForumPostAct::Locked(!locked)));
+        }
+        if manage || mine {
+            rows.push(item(None, crate::i18n::tr("Edit Post"), ForumPostAct::Edit));
+        }
+        // Edit Tags: the forum's tags with their emoji, the ones this post carries checked.
+        if let (Some(forum), true) = (forum, manage || mine) {
             if !forum.available_tags.is_empty() {
                 let tags: Vec<Row<ForumPostAct>> = forum
                     .available_tags
                     .iter()
-                    .map(|tag| Row::Check { glyph: None, label: crate::i18n::tr(&tag.name).into(), on: post.applied_tags.contains(&tag.id), act: ForumPostAct::ToggleTag(tag.id) })
+                    .map(|tag| Row::Check { pic: tag_emoji(tag), glyph: None, label: tag.name.clone(), on: post.applied_tags.contains(&tag.id), act: ForumPostAct::ToggleTag(tag.id) })
                     .collect();
                 rows.push(Row::Sub { glyph: None, label: crate::i18n::tr("Edit Tags").into(), sub: None, rows: tags });
             }
@@ -935,10 +976,14 @@ impl Patina {
         rows.push(Row::Sub { glyph: None, label: crate::i18n::tr("Notification Settings").into(), sub: None, rows: notify });
         rows.push(Row::Sep);
         if manage {
+            rows.push(item(None, crate::i18n::tr(if pinned { "Unpin Post" } else { "Pin Post" }), ForumPostAct::Pinned(!pinned)));
+        }
+        if manage || mine {
             rows.push(Row::Item { glyph: None, label: crate::i18n::tr("Delete Post").into(), sub: None, act: ForumPostAct::Delete, danger: true, enabled: true });
         }
-        rows.push(item(None, crate::i18n::tr(if following { "Unfollow Post" } else { "Follow Post" }), ForumPostAct::Followed(!following)));
-        rows.push(Row::Sep);
+        if !matches!(rows.last(), Some(Row::Sep)) {
+            rows.push(Row::Sep);
+        }
         rows.push(item(Some(icon::ID), crate::i18n::tr("Copy Thread ID"), ForumPostAct::CopyId));
         rows
     }
@@ -971,7 +1016,22 @@ impl Patina {
         match act {
             ForumPostAct::MarkRead => self.mark_channel_read(post),
             ForumPostAct::Closed(c) => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Closed(c) }),
-            ForumPostAct::Unlock => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Unlocked }),
+            ForumPostAct::Locked(on) => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Locked(on) }),
+            ForumPostAct::Pinned(on) => {
+                let flags = self.store.channels.get(&post).map_or(0, |c| c.flags);
+                let flags = if on { flags | Channel::FLAG_PINNED } else { flags & !Channel::FLAG_PINNED };
+                self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Pinned { on, flags } });
+            }
+            ForumPostAct::Edit => self.open_channel_settings(post),
+            ForumPostAct::Favorite(on) => match self.account_proto.set_favorite(post, on) {
+                Ok(Some(patch)) => {
+                    self.store.favorites = self.account_proto.favorites();
+                    self.api("gm:fav", reqwest::Method::PATCH, "/users/@me/settings-proto/1", Some(json!({ "settings": patch })));
+                    self.toast(crate::i18n::tr(if on { "Added to Favorites." } else { "Removed from Favorites." }), false);
+                }
+                Ok(None) => {}
+                Err(_) => self.toast(crate::i18n::tr("Couldn't read your Favorites."), true),
+            },
             ForumPostAct::ToggleTag(tag) => {
                 if let Some(pc) = self.store.channels.get(&post) {
                     let mut tags: Vec<Id> = pc.applied_tags.clone();

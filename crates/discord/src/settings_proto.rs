@@ -531,6 +531,22 @@ mod tests {
     }
 
     #[test]
+    fn favorites_are_added_and_taken_out() {
+        let mut raw = RawSettings::default();
+        let patch = raw.set_favorite(Id(42), true).unwrap();
+        assert!(patch.is_some());
+        let favs = raw.favorites();
+        assert_eq!(favs.channels.len(), 1);
+        assert_eq!((favs.channels[0].id, favs.channels[0].category, favs.channels[0].position), (Id(42), false, 1));
+        assert_eq!(raw.set_favorite(Id(42), true).unwrap(), None);
+        raw.set_favorite(Id(43), true).unwrap();
+        assert_eq!(raw.favorites().channels.iter().map(|c| (c.id, c.position)).collect::<Vec<_>>(), [(Id(42), 1), (Id(43), 2)]);
+        raw.set_favorite(Id(42), false).unwrap();
+        assert_eq!(raw.favorites().channels.iter().map(|c| c.id).collect::<Vec<_>>(), [Id(43)]);
+        assert_eq!(raw.set_favorite(Id(42), false).unwrap(), None);
+    }
+
+    #[test]
     fn decodes_status_custom_and_folders() {
         let s = decode(&settings_with("dnd", ".gg/rust", &[(Some(5), "Games", &[1, 2]), (None, "", &[3])])).unwrap();
         assert_eq!(s.version, 7);
@@ -912,6 +928,63 @@ impl RawSettings {
         message(14, &body, &mut patch);
         self.sections.insert(14, body);
         Some(STANDARD.encode(patch))
+    }
+
+    /// Add a channel to your Favourites (last, outside any favourites
+    /// category), or take it out. Every other byte of the section is kept.
+    /// Returns the patch for `PATCH /users/@me/settings-proto/1`, or `None`
+    /// when it already is (or isn't) a favourite.
+    pub fn set_favorite(&mut self, channel: Id, on: bool) -> Result<Option<String>, DecodeError> {
+        let old = self.sections.get(&15).map_or(&[][..], Vec::as_slice);
+        let (mut body, mut had, mut last) = (Vec::new(), false, 0u64);
+        for f in fields(old)? {
+            if f.number == 1 {
+                let (mut key, mut position) = (None, 0);
+                for e in fields(f.message()?)? {
+                    match e.number {
+                        1 => key = Some(e.fixed64()?),
+                        2 => {
+                            if let Some(p) = fields(e.message()?)?.into_iter().find(|v| v.number == 3) {
+                                position = p.integer()?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                last = last.max(position);
+                if key == Some(channel.0) {
+                    had = true;
+                    if !on {
+                        continue;
+                    }
+                }
+            }
+            body.extend_from_slice(f.raw);
+        }
+        if had == on {
+            return Ok(None);
+        }
+        if on {
+            // FavoriteChannel { type: 1 (a channel), position }.
+            let mut fav = Vec::new();
+            write_varint(2 << 3, &mut fav);
+            write_varint(1, &mut fav);
+            write_varint(3 << 3, &mut fav);
+            write_varint(last + 1, &mut fav);
+            let mut entry = Vec::new();
+            fixed64_field(1, channel.0, &mut entry);
+            message(2, &fav, &mut entry);
+            message(1, &entry, &mut body);
+        }
+        let mut patch = Vec::new();
+        message(15, &body, &mut patch);
+        self.sections.insert(15, body);
+        Ok(Some(STANDARD.encode(patch)))
+    }
+
+    /// Your Favourites as stored now.
+    pub fn favorites(&self) -> Favorites {
+        decode_favorites(self.sections.get(&15).map_or(&[][..], Vec::as_slice)).unwrap_or_default()
     }
 
     /// The server list (folders and loose servers) as stored now.
