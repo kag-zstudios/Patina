@@ -66,7 +66,7 @@ fn in_order(hay: &str, needle: &str) -> bool {
 
 /// What a user is typed as in the box: the username (with the old #tag where
 /// an account still has one, as bots do).
-fn user_tag(u: &User) -> String {
+pub(super) fn user_tag(u: &User) -> String {
     match u.discriminator.as_deref().filter(|d| !d.is_empty() && d.chars().any(|c| c != '0')) {
         Some(d) => format!("{}#{d}", u.username),
         None => u.username.clone(),
@@ -97,40 +97,72 @@ impl Entry {
     }
 }
 
-/// `text` with each "@name" (or "#name": `sigil`) from `names` (name →
-/// mention) made a real mention. The longest name wins ("@Mod Team" over "@Mod"), it has to be a
-/// whole word, and code spans are left alone.
-fn replace_names(text: &str, sigil: char, names: &[(String, String)]) -> String {
-    let mut out = String::with_capacity(text.len());
+/// Where each "@name" (or "#name": `sigil`) from `names` (name → mention)
+/// is in `text`: (byte range, sigil included; index in `names`). The longest
+/// name wins ("@Mod Team" over "@Mod"), it has to be a whole word, and code
+/// spans are left alone.
+fn name_spans(text: &str, sigil: char, names: &[(String, String)]) -> Vec<(std::ops::Range<usize>, usize)> {
+    let mut out = Vec::new();
     let mut code = false;
     let mut prev: Option<char> = None;
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
         if c == '`' {
             code = !code;
         }
         if c == sigil && !code && prev.map_or(true, char::is_whitespace) {
-            let after = &rest[1..];
+            let after = &text[at + 1..];
             let hit = names
                 .iter()
-                .filter(|(name, _)| {
+                .enumerate()
+                .filter(|(_, (name, _))| {
                     !name.is_empty()
                         && after.get(..name.len()).is_some_and(|s| s.eq_ignore_ascii_case(name))
                         && !after[name.len()..].chars().next().is_some_and(|n| n.is_alphanumeric() || n == '_' || (sigil == '#' && n == '-'))
                 })
-                .max_by_key(|(name, _)| name.len());
-            if let Some((name, mention)) = hit {
-                out.push_str(mention);
+                .max_by_key(|(_, (name, _))| name.len());
+            if let Some((i, (name, _))) = hit {
+                let end = at + 1 + name.len();
+                out.push((at..end, i));
                 prev = name.chars().last();
-                rest = &after[name.len()..];
+                at = end;
                 continue;
             }
         }
-        out.push(c);
         prev = Some(c);
-        rest = &rest[c.len_utf8()..];
+        at += c.len_utf8();
     }
     out
+}
+
+/// `text` with each name [`name_spans`] finds made its real mention.
+fn replace_names(text: &str, sigil: char, names: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (r, i) in name_spans(text, sigil, names) {
+        out.push_str(&text[last..r.start]);
+        out.push_str(&names[i].1);
+        last = r.end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// What "@" and "#" names stand for in a channel's message box: (name, mention).
+#[derive(Default)]
+pub(super) struct MentionNames {
+    users: Vec<(String, String)>,
+    channels: Vec<(String, String)>,
+}
+
+impl MentionNames {
+    /// The byte ranges of `text` that will be sent as mentions.
+    pub(super) fn spans(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+        let mut out: Vec<_> = name_spans(text, '@', &self.users).into_iter().map(|(r, _)| r).collect();
+        out.extend(name_spans(text, '#', &self.channels).into_iter().map(|(r, _)| r));
+        out.sort_by_key(|r| r.start);
+        out
+    }
 }
 
 impl Patina {
@@ -352,27 +384,31 @@ impl Patina {
     /// "#channel" turned into mentions Discord delivers (`<@id>`, `<@&id>`,
     /// `<#id>`).
     pub fn resolve_mentions(&self, text: &str, ch: Id) -> String {
-        let text = if text.contains('#') {
-            let names: Vec<(String, String)> =
-                self.channel_pool(ch).iter().map(|c| (c.name.clone().unwrap_or_default(), format!("<#{}>", c.id))).collect();
-            replace_names(text, '#', &names)
-        } else {
-            text.to_string()
-        };
-        let text = text.as_str();
-        if !text.contains('@') {
-            return text.to_string();
+        let names = self.mention_names(ch, text);
+        let text = replace_names(text, '#', &names.channels);
+        replace_names(&text, '@', &names.users)
+    }
+
+    /// The names [`Self::resolve_mentions`] turns into mentions, for the
+    /// sigils `text` has.
+    pub(super) fn mention_names(&self, ch: Id, text: &str) -> MentionNames {
+        let mut out = MentionNames::default();
+        if text.contains('#') {
+            out.channels = self.channel_pool(ch).iter().map(|c| (c.name.clone().unwrap_or_default(), format!("<#{}>", c.id))).collect();
         }
-        let mut names: Vec<(String, String)> = self.mention_pool(ch).iter().map(|(u, _)| (user_tag(u), format!("<@{}>", u.id))).collect();
+        if !text.contains('@') {
+            return out;
+        }
+        out.users = self.mention_pool(ch).iter().map(|(u, _)| (user_tag(u), format!("<@{}>", u.id))).collect();
         let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id).and_then(|g| self.store.guilds.get(&g));
         if let Some(g) = guild {
-            names.extend(g.guild.roles.iter().filter(|r| r.id != g.guild.id).map(|r| (r.name.clone(), format!("<@&{}>", r.id))));
+            out.users.extend(g.guild.roles.iter().filter(|r| r.id != g.guild.id).map(|r| (r.name.clone(), format!("<@&{}>", r.id))));
         }
         // (These two already are what Discord wants; listed so "@everyone"
         // never matches a role or user called "every".)
-        names.push(("everyone".into(), "@everyone".into()));
-        names.push(("here".into(), "@here".into()));
-        replace_names(text, '@', &names)
+        out.users.push(("everyone".into(), "@everyone".into()));
+        out.users.push(("here".into(), "@here".into()));
+        out
     }
 
     /// Arrows / Enter / Tab / Escape for the list, taken before the message
@@ -610,7 +646,7 @@ impl Patina {
 
 #[cfg(test)]
 mod tests {
-    use super::{query_at, replace_names};
+    use super::{name_spans, query_at, replace_names};
 
     #[test]
     fn the_word_after_an_at_is_the_query() {
@@ -651,5 +687,12 @@ mod tests {
         assert_eq!(replace_names("<@1> @everyone @nobody", '@', &names), "<@1> @everyone @nobody");
         let channels = vec![("general".to_string(), "<#7>".to_string()), ("general-chat".to_string(), "<#8>".to_string())];
         assert_eq!(replace_names("go to #general or #general-chat, not a#general", '#', &channels), "go to <#7> or <#8>, not a#general");
+    }
+
+    #[test]
+    fn the_box_knows_where_mentions_are() {
+        let names = vec![("ashh5m_".to_string(), "<@1>".to_string()), ("Mod".to_string(), "<@&2>".to_string())];
+        let spans: Vec<_> = name_spans("hé @ashh5m_ and @Mod, @nobody", '@', &names).into_iter().map(|(r, i)| (r, i)).collect();
+        assert_eq!(spans, vec![(4..12, 0), (17..21, 1)]);
     }
 }

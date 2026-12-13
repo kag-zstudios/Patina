@@ -75,6 +75,10 @@ pub struct ForumState {
     /// Posts Discord listed for Patina (so a missing first message means it was
     /// deleted, not that Patina hasn't asked).
     listed: std::collections::HashSet<Id>,
+    /// Posts Patina heard of by itself (made since the list came): their
+    /// first message asked for, and the requests in flight.
+    first_asked: std::collections::HashSet<Id>,
+    first_tags: Vec<(Id, String)>,
     has_more: bool,
     loaded: bool,
     error: Option<String>,
@@ -642,6 +646,50 @@ impl Patina {
         self.forum.search_tag = Some(tag);
     }
 
+    /// The first message of each post Discord's lists didn't bring (one made
+    /// since, which only the gateway told of), so its card has an author and
+    /// a preview like the others. A forum post's first message has the
+    /// post's id.
+    fn forum_first_messages(&mut self, ch: Id) {
+        let tags = std::mem::take(&mut self.forum.first_tags);
+        let mut answered = Vec::new();
+        for (post, tag) in tags {
+            match self.api_take(&tag) {
+                Some(Ok(v)) => {
+                    let first = v.as_array().into_iter().flatten().filter_map(|m| Message::deserialize(m).ok()).find(|m| m.id == post);
+                    // (None: it was deleted.)
+                    if let Some(m) = first {
+                        answered.push(m);
+                    }
+                    self.forum.listed.insert(post);
+                }
+                Some(Err(e)) => log::warn!("forum: post {post}: couldn't load its first message: {e}"),
+                None => self.forum.first_tags.push((post, tag)),
+            }
+        }
+        if !answered.is_empty() {
+            self.request_unknown_members(ch, &answered);
+            for m in answered {
+                self.forum.first.insert(m.channel_id, m);
+            }
+        }
+        let missing: Vec<Id> = self
+            .store
+            .channels
+            .values()
+            .filter(|c| c.parent_id == Some(ch) && channel_kind::is_thread(c.kind))
+            .map(|c| c.id)
+            .filter(|id| !self.forum.first.contains_key(id) && !self.forum.listed.contains(id) && !self.forum.first_asked.contains(id))
+            .take(5usize.saturating_sub(self.forum.first_tags.len()))
+            .collect();
+        for post in missing {
+            self.forum.first_asked.insert(post);
+            let tag = format!("forum-first:{post}");
+            self.api(&tag, reqwest::Method::GET, format!("/channels/{post}/messages?around={post}&limit=1"), None);
+            self.forum.first_tags.push((post, tag));
+        }
+    }
+
     /// Take the list request's answer (and drop answers nobody waits for).
     fn forum_poll(&mut self) {
         let stale = std::mem::take(&mut self.forum.stale);
@@ -784,6 +832,9 @@ impl Patina {
     /// What `post`'s card shows.
     fn forum_card<'a>(&'a self, forum: &'a Channel, post: &'a Channel, title: &'a str, by_creation: bool, thumb_px: u32) -> Card<'a> {
         let first = self.forum.first.get(&post.id);
+        // With no first message (deleted, or not loaded yet), the post's
+        // creator still names it.
+        let owner = post.owner_id.and_then(|o| self.store.users.get(&o));
         let last = if by_creation { post.id } else { post.last_message_id.unwrap_or(post.id).max(post.id) };
         let last_read = self.store.read_states.get(&post.id).and_then(|r| r.last_read);
         Card {
@@ -792,9 +843,9 @@ impl Patina {
             preview: match first {
                 Some(m) => Some(Some((m.display_name().to_string(), self.plain_mentions(m, &m.content).split_whitespace().collect::<Vec<_>>().join(" ")))),
                 None if self.forum.listed.contains(&post.id) => Some(None),
-                None => None,
+                None => owner.map(|u| Some((self.store.name_in(forum.guild_id, Some(post.id), u), String::new()))),
             },
-            avatar: first.map(|m| m.author.avatar_or_default(48)),
+            avatar: first.map(|m| m.author.avatar_or_default(48)).or_else(|| owner.map(|u| u.avatar_or_default(48))),
             author_color: first.map(|m| self.name_color(m)).filter(|c| *c != self.theme.header_primary),
             thumb: first.and_then(|m| thumbnail(m, thumb_px)),
             reaction: first.and_then(|m| leading_reaction(forum, m)),
@@ -959,6 +1010,7 @@ impl Patina {
             stale.extend(self.forum.tag.take());
             stale.extend(self.forum.active_tag.take());
             stale.extend(self.forum.search_tag.take());
+            stale.extend(self.forum.first_tags.drain(..).map(|(_, tag)| tag));
             self.forum = ForumState {
                 channel: Some(ch),
                 by_creation,
@@ -971,6 +1023,7 @@ impl Patina {
             self.forum_load(ch, 0);
         }
         self.forum_poll();
+        self.forum_first_messages(ch);
         // (With no form open, the box searches the posts by title.)
         let needle = if self.forum.draft.is_none() { self.forum.query.trim().to_string() } else { String::new() };
         self.forum_search(ch, &needle);

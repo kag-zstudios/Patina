@@ -2334,7 +2334,13 @@ impl Patina {
                 }
             }
             "THREAD_LIST_SYNC" => self.store.thread_list_sync(&d),
-            "THREAD_MEMBERS_UPDATE" => self.store.thread_members_update(&d),
+            "THREAD_MEMBERS_UPDATE" => {
+                self.store.thread_members_update(&d);
+                // Someone joined or left the post you're in: its list again.
+                if let Some(th) = Id::from_value(&d["id"]).filter(|th| Some(*th) == self.current_channel) {
+                    self.subscribe_members(th);
+                }
+            }
             // Your own membership of a thread (joined, or its settings changed).
             "THREAD_MEMBER_UPDATE" => {
                 if let Some(id) = Id::from_value(&d["id"]) {
@@ -2445,6 +2451,14 @@ impl Patina {
             }
             "MESSAGE_ACK" => self.store.message_ack(&d),
             "GUILD_MEMBER_LIST_UPDATE" => self.store.member_list_update(&d),
+            // A thread's (forum post's) own member list, whole each time.
+            "THREAD_MEMBER_LIST_UPDATE" => {
+                if let (Some(guild), Some(thread)) = (Id::from_value(&d["guild_id"]), Id::from_value(&d["thread_id"])) {
+                    let list = self.store.thread_member_list(guild, &d["members"]);
+                    log::info!("thread {thread}: its member list came ({} members)", list.member_count);
+                    self.thread_member_lists.insert(thread, (Some(list), Instant::now()));
+                }
+            }
             "VOICE_STATE_UPDATE" => {
                 // Discord's "stream started / ended" sounds: someone in your call (or
                 // you) went live or stopped.
@@ -3537,10 +3551,14 @@ impl Patina {
 
     /// Ask Discord for this channel's member list (and typing events).
     pub fn subscribe_members(&mut self, channel: Id) {
-        let channel = self.store.member_list_channel(channel);
+        let is_thread = |c: Id| self.store.channels.get(&c).is_some_and(|c| discord::model::channel_kind::is_thread(c.kind));
+        let parent = self.store.member_list_channel(channel);
+        // The thread (forum post) open in it lists its own members.
+        let thread = Some(channel).filter(|c| is_thread(*c)).or_else(|| self.current_channel.filter(|c| is_thread(*c) && self.store.member_list_channel(*c) == parent));
+        let channel = parent;
         let Some(guild) = self.store.channels.get(&channel).and_then(|c| c.guild_id) else { return };
         let windows = *self.member_windows.entry(channel).or_insert(1);
-        self.backend.send(Command::SubscribeMembers { guild, channel, windows });
+        self.backend.send(Command::SubscribeMembers { guild, channel, windows, thread });
     }
 
     /// Where you'd read up to in `ch`, if it has unread messages.

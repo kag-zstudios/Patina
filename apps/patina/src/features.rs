@@ -134,6 +134,11 @@ pub struct ComposeTools {
     pub apps_nav: i32,
     pub apps_pick: bool,
     pub apps_scroll: bool,
+    /// Rows in the list above a picked command last frame (arrows / Tab go to
+    /// it when > 0), and whether Enter picks one too (a choice being typed)
+    /// rather than sending.
+    pub apps_rows: usize,
+    pub apps_enter: bool,
     /// The "@word" at the caret this frame (the member list sits above the box).
     pub mention: Option<MentionQuery>,
     /// Rows in that list last frame (arrows / Enter / Tab go to it when > 0).
@@ -241,7 +246,8 @@ pub struct CommandDraft {
     pub app_name: String,
     /// The chosen subcommand path ("group sub"), if it has those.
     pub path: Vec<String>,
-    /// Option name → typed value.
+    /// Option name → value: the files picked for file options (the rest
+    /// is typed in the message box, "/cmd name: value", and read on send).
     pub values: Vec<(String, String)>,
 }
 

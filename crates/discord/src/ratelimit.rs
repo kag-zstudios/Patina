@@ -147,12 +147,14 @@ impl Bucket {
     }
 }
 
-/// Older-message pages, across all channels: 3 at once, then one every 2 s;
-/// a long scroll back (30 pages, about 1,500 messages, within a few minutes)
-/// slows to one every 10 s. Discord's own client never pages faster than a
-/// person reads, so neither does this.
+/// Older-message pages, across all channels: 6 at once, then one a second,
+/// about as fast as Discord's own client asks while you scroll up; a very
+/// long scroll back (60 pages, about 3,000 messages, within a few minutes)
+/// slows to one every 5 s. (It was 3, then one every 2 s and every 10 s past
+/// 30 pages: scrolling up stalled on a spinner where Discord doesn't.)
+/// Discord's per-route limits still apply on top (see [`acquire`]).
 static HISTORY: LazyLock<Mutex<(Bucket, Bucket)>> =
-    LazyLock::new(|| Mutex::new((Bucket::new(3.0, 0.5), Bucket::new(30.0, 0.1))));
+    LazyLock::new(|| Mutex::new((Bucket::new(6.0, 1.0), Bucket::new(60.0, 0.2))));
 
 /// Wait for the turn of the next page of older messages; how long that was.
 pub async fn history_page() -> Duration {

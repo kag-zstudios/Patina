@@ -329,12 +329,7 @@ struct CommandEntry {
 
 impl CommandEntry {
     fn label(&self) -> String {
-        let mut s = format!("/{}", self.cmd["name"].as_str().unwrap_or(""));
-        for p in &self.path {
-            s.push(' ');
-            s.push_str(p);
-        }
-        s
+        command_label(&self.cmd, &self.path)
     }
 }
 
@@ -503,6 +498,96 @@ fn option_defs(cmd: &Value, path: &[String]) -> Vec<Value> {
             .unwrap_or_default();
     }
     opts.into_iter().filter(|o| !matches!(o["type"].as_u64(), Some(1 | 2))).collect()
+}
+
+/// What a picked command starts the message box with: "/name sub".
+fn command_label(cmd: &Value, path: &[String]) -> String {
+    let mut s = format!("/{}", cmd["name"].as_str().unwrap_or(""));
+    for p in path {
+        s.push(' ');
+        s.push_str(p);
+    }
+    s
+}
+
+/// An option typed after a command in the message box, "name: value": the
+/// "name:" tag and the value after it (trimmed; empty where it would start),
+/// as byte ranges.
+#[derive(Debug, PartialEq)]
+struct CommandArg {
+    name: String,
+    tag: std::ops::Range<usize>,
+    value: std::ops::Range<usize>,
+}
+
+/// The options typed after `label` in `text` ("/cmd a: 1 b: two words"),
+/// as Discord's box takes them: a known option's name and ":" at a word's
+/// start opens one, and its value runs to the next. None once the text no
+/// longer starts with the command.
+fn command_args(text: &str, label: &str, names: &[String]) -> Option<Vec<CommandArg>> {
+    text.get(..label.len()).filter(|h| h.eq_ignore_ascii_case(label))?;
+    if text[label.len()..].chars().next().is_some_and(|c| !c.is_whitespace()) {
+        return None;
+    }
+    let mut tags: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+    let mut after_space = false;
+    for (i, c) in text[label.len()..].char_indices().map(|(i, c)| (i + label.len(), c)) {
+        if after_space && !c.is_whitespace() {
+            let rest = &text[i..];
+            let hit = names
+                .iter()
+                .filter(|n| !n.is_empty() && rest.get(..n.len()).is_some_and(|h| h.eq_ignore_ascii_case(n)) && rest[n.len()..].starts_with(':'))
+                .max_by_key(|n| n.len());
+            if let Some(n) = hit {
+                tags.push((n.clone(), i..i + n.len() + 1));
+            }
+        }
+        after_space = c.is_whitespace();
+    }
+    let mut out = Vec::new();
+    for (k, (name, tag)) in tags.iter().enumerate() {
+        let end = tags.get(k + 1).map_or(text.len(), |t| t.1.start);
+        let raw = &text[tag.end..end];
+        let start = tag.end + (raw.len() - raw.trim_start().len());
+        let stop = (tag.end + raw.trim_end().len()).max(start);
+        out.push(CommandArg { name: name.clone(), tag: tag.clone(), value: start..stop });
+    }
+    Some(out)
+}
+
+/// Option name → value as typed after the command. Text before any
+/// "name:" goes to the first required option (else the first), as
+/// "/shrug hi" means on Discord.
+fn command_values(text: &str, label: &str, defs: &[Value]) -> Vec<(String, String)> {
+    let names: Vec<String> = defs.iter().filter_map(|o| o["name"].as_str().map(String::from)).collect();
+    let Some(args) = command_args(text, label, &names) else { return Vec::new() };
+    let mut out: Vec<(String, String)> = args.iter().map(|a| (a.name.clone(), text[a.value.clone()].to_string())).collect();
+    let lead = text[label.len()..args.first().map_or(text.len(), |a| a.tag.start)].trim();
+    if !lead.is_empty() {
+        let first = defs.iter().find(|o| o["required"] == true).or(defs.first()).and_then(|o| o["name"].as_str());
+        if let Some(n) = first.filter(|n| !out.iter().any(|(m, _)| m == n)) {
+            out.insert(0, (n.to_string(), lead.to_string()));
+        }
+    }
+    out
+}
+
+/// For drawing a picked command in the message box: the "/command" (true)
+/// and each option's "name:" tag (false), as byte ranges.
+pub(super) fn command_marks(text: &str, label: &str, names: &[String]) -> Vec<(std::ops::Range<usize>, bool)> {
+    let Some(args) = command_args(text, label, names) else { return Vec::new() };
+    std::iter::once((0..label.len(), true)).chain(args.into_iter().map(|a| (a.tag, false))).collect()
+}
+
+/// `text` with `range` replaced by `insert` and a space: the new text and
+/// the caret after the space (a character index).
+fn splice_value(text: &str, range: std::ops::Range<usize>, insert: &str) -> (String, usize) {
+    let mut out = text[..range.start].to_string();
+    out.push_str(insert);
+    out.push(' ');
+    let caret = out.chars().count();
+    out.push_str(text[range.end..].trim_start());
+    (out, caret)
 }
 
 impl Patina {
@@ -1269,7 +1354,14 @@ impl Patina {
 
     pub(super) fn app_launcher_ui(&mut self, ctx: &egui::Context) {
         let Some((ch, composer)) = self.compose.composer_rect else { return };
-        if Some(ch) != self.current_channel || self.compose.command.is_some() {
+        if Some(ch) != self.current_channel {
+            return;
+        }
+        if self.compose.command.as_ref().is_some_and(|d| d.channel == ch) {
+            self.command_options_ui(ctx, ch, composer);
+            return;
+        }
+        if self.compose.command.is_some() {
             return;
         }
         let draft = self.drafts.get(&ch).cloned().unwrap_or_default();
@@ -1501,159 +1593,258 @@ impl Patina {
                 self.compose.focus_composer = true;
             }
         } else if let Some((cmd, app_name, path)) = chosen {
-            self.drafts.insert(ch, String::new());
+            // As on Discord the command goes in the message box, with its
+            // first required option ready to fill in ("/ban user: ").
+            let label = command_label(&cmd, &path);
+            let first = option_defs(&cmd, &path).into_iter().find(|o| o["required"] == true).and_then(|o| o["name"].as_str().map(String::from));
+            let text = match first {
+                Some(n) => format!("{label} {n}: "),
+                None => format!("{label} "),
+            };
+            let id = egui::Id::new(("composer", ch.0));
+            let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
+            st.store(ctx, id);
+            self.drafts.insert(ch, text);
             self.compose.apps_sel = 0;
+            self.compose.focus_composer = true;
             self.compose.command = Some(CommandDraft { channel: ch, cmd, app_name, path, values: Vec::new() });
         } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.compose.apps_dismissed = Some((ch, draft));
         }
     }
 
-    /// Enter in the composer while a command is filled in.
-    pub(super) fn submit_command(&mut self, ch: Id) {
-        let Some(d) = self.compose.command.take().filter(|d| d.channel == ch) else { return };
-        match self.run_command(&d) {
-            Ok(()) => {}
+    /// The picked command in this channel's message box, for drawing it:
+    /// its "/name" and its options' names.
+    pub(super) fn command_shape(&self, ch: Id) -> Option<(String, Vec<String>)> {
+        let d = self.compose.command.as_ref().filter(|d| d.channel == ch)?;
+        let names = option_defs(&d.cmd, &d.path).iter().filter_map(|o| o["name"].as_str().map(String::from)).collect();
+        Some((command_label(&d.cmd, &d.path), names))
+    }
+
+    /// Enter in the message box while it holds a picked command: run it
+    /// with the options typed there. True once it's sent (the box empties).
+    pub(super) fn submit_command(&mut self, ch: Id, text: &str) -> bool {
+        let Some(d) = self.compose.command.take().filter(|d| d.channel == ch) else { return false };
+        let defs = option_defs(&d.cmd, &d.path);
+        let mut values = command_values(text, &command_label(&d.cmd, &d.path), &defs);
+        // A file option's value is the file picked for it (the box shows its name).
+        for (name, v) in values.iter_mut() {
+            if defs.iter().any(|o| o["name"].as_str() == Some(name.as_str()) && o["type"] == 11) {
+                *v = d.values.iter().find(|(n, _)| n == name).map(|(_, p)| p.clone()).unwrap_or_default();
+            }
+        }
+        let typed = CommandDraft { channel: d.channel, cmd: d.cmd.clone(), app_name: d.app_name.clone(), path: d.path.clone(), values };
+        match self.run_command(&typed) {
+            Ok(()) => true,
             Err(e) => {
                 self.toast(e, true);
                 self.compose.command = Some(d);
+                false
             }
         }
     }
 
-    /// The chosen command, filled in above the composer: one field per
-    /// option, then Send (or Enter).
-    pub(super) fn command_bar(&mut self, ui: &mut Ui, ch: Id) {
-        let Some(mut d) = self.compose.command.take().filter(|d| d.channel == ch) else { return };
-        let t = self.theme.clone();
-        let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id);
-        let defs = option_defs(&d.cmd, &d.path);
-        let mut run = false;
-        let mut cancel = false;
-        let channels: Vec<(String, String)> = guild
-            .map(|g| {
-                let mut v: Vec<(String, String)> = self
-                    .store
-                    .channels
-                    .values()
-                    .filter(|c| c.guild_id == Some(g) && !discord::model::channel_kind::is_thread(c.kind) && c.kind != 4)
-                    .map(|c| (c.id.to_string(), c.name.clone().unwrap_or_default()))
-                    .collect();
-                v.sort_by(|a, b| a.1.cmp(&b.1));
-                v
-            })
-            .unwrap_or_default();
-        let roles: Vec<(String, String)> = guild
-            .and_then(|g| self.store.guilds.get(&g))
-            .map(|g| g.guild.roles.iter().map(|r| (r.id.to_string(), r.name.clone())).collect())
-            .unwrap_or_default();
-        let label = {
-            let mut s = format!("/{}", d.cmd["name"].as_str().unwrap_or(""));
-            for p in &d.path {
-                s.push(' ');
-                s.push_str(p);
-            }
-            s
+    /// Discord's list above a picked command: for the option the caret is
+    /// in, what it can be (its choices, channels, roles, members or a file),
+    /// else the options not given yet. Arrows move, Tab (and Enter, for a
+    /// value being picked) or a click take one.
+    fn command_options_ui(&mut self, ctx: &egui::Context, ch: Id, composer: Rect) {
+        self.compose.apps_rows = 0;
+        self.compose.apps_enter = false;
+        let Some(d) = self.compose.command.as_ref().filter(|d| d.channel == ch) else { return };
+        let (cmd, path) = (d.cmd.clone(), d.path.clone());
+        let label = command_label(&cmd, &path);
+        let defs = option_defs(&cmd, &path);
+        let names: Vec<String> = defs.iter().filter_map(|o| o["name"].as_str().map(String::from)).collect();
+        let draft = self.drafts.get(&ch).cloned().unwrap_or_default();
+        // Taking the "/command" out of the box drops it, as on Discord.
+        let Some(args) = command_args(&draft, &label, &names) else {
+            self.compose.command = None;
+            return;
         };
-        Frame::none()
-            .fill(t.bg_secondary)
-            .rounding(egui::Rounding { nw: 8.0, ne: 8.0, sw: 0.0, se: 0.0 })
-            .inner_margin(Margin::symmetric(14.0, 10.0))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&label).font(strong(15.0)).color(t.header_primary));
-                    ui.label(RichText::new(format!("— {}", d.app_name)).size(13.0).color(t.text_muted));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        run = button(ui, "Send", t.accent, Color32::WHITE, vec2(64.0, 30.0), true).clicked();
-                        let x = ui.add(egui::Label::new(RichText::new(icon::CLOSE).font(icon_font(12.0)).color(t.interactive_normal)).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
-                        cancel = x.on_hover_text(crate::i18n::tr("Cancel")).clicked();
-                    });
+        let id = egui::Id::new(("composer", ch.0));
+        let caret = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index);
+        let caret = caret.map_or(draft.len(), |c| draft.char_indices().nth(c).map_or(draft.len(), |(i, _)| i));
+        let current = args.iter().rev().find(|a| a.tag.end <= caret);
+        let def = current.and_then(|a| defs.iter().find(|o| o["name"].as_str() == Some(a.name.as_str())));
+        let typed = current.map(|a| draft[a.value.clone()].to_lowercase()).unwrap_or_default();
+
+        enum Row {
+            Value { shown: String, detail: String, insert: String, avatar: Option<(Option<String>, String)> },
+            File(Option<String>),
+            Add { name: String, detail: String },
+        }
+        let mut rows: Vec<Row> = Vec::new();
+        let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id);
+        let title = match def {
+            Some(def) => {
+                let name = def["name"].as_str().unwrap_or("");
+                let kind = def["type"].as_u64().unwrap_or(3);
+                let value = |shown: String, detail: String, insert: String| Row::Value { shown, detail, insert, avatar: None };
+                let mut list: Vec<Row> = Vec::new();
+                if let Some(choices) = def["choices"].as_array() {
+                    list.extend(choices.iter().map(|c| {
+                        let n = c["name"].as_str().unwrap_or("").to_string();
+                        value(n.clone(), String::new(), n)
+                    }));
+                } else {
+                    match kind {
+                        5 => list.extend(["True", "False"].map(|b| value(b.into(), String::new(), b.into()))),
+                        7 => {
+                            let mut chans: Vec<_> = self
+                                .store
+                                .channels
+                                .values()
+                                .filter(|c| guild.is_some() && c.guild_id == guild && !channel_kind::is_thread(c.kind) && c.kind != 4)
+                                .filter_map(|c| c.name.clone())
+                                .collect();
+                            chans.sort();
+                            list.extend(chans.into_iter().map(|n| value(format!("#{n}"), String::new(), n)));
+                        }
+                        6 | 8 | 9 => {
+                            if kind != 8 {
+                                for (u, nick) in self.mention_pool(ch) {
+                                    let tag = super::mentions::user_tag(&u);
+                                    let shown = nick.filter(|n| !n.is_empty()).unwrap_or_else(|| u.display_name().to_string());
+                                    list.push(Row::Value { avatar: Some((u.avatar_url(64), shown.clone())), shown, detail: tag.clone(), insert: tag });
+                                }
+                            }
+                            if kind != 6 {
+                                let roles = guild.and_then(|g| self.store.guilds.get(&g)).map(|g| g.guild.roles.iter().filter(|r| r.id != g.guild.id).map(|r| r.name.clone()).collect::<Vec<_>>());
+                                list.extend(roles.unwrap_or_default().into_iter().map(|n| value(format!("@{n}"), String::new(), n)));
+                            }
+                        }
+                        11 => {
+                            let picked = self.compose.command.as_ref().and_then(|d| d.values.iter().find(|(n, _)| n == name)).map(|(_, p)| p.clone());
+                            rows.push(Row::File(picked));
+                        }
+                        _ => {}
+                    }
+                }
+                // What's typed narrows the list; typed out in full, Enter sends.
+                let exact = list.iter().any(|r| matches!(r, Row::Value { insert, .. } if insert.to_lowercase() == typed));
+                list.retain(|r| match r {
+                    Row::Value { shown, insert, .. } => typed.is_empty() || shown.to_lowercase().contains(&typed) || insert.to_lowercase().contains(&typed),
+                    _ => true,
                 });
-                for def in &defs {
-                    let name = def["name"].as_str().unwrap_or("").to_string();
-                    let kind = def["type"].as_u64().unwrap_or(3);
-                    let required = def["required"].as_bool().unwrap_or(false);
-                    let idx = match d.values.iter().position(|(n, _)| *n == name) {
-                        Some(i) => i,
-                        None => {
-                            d.values.push((name.clone(), String::new()));
-                            d.values.len() - 1
+                list.truncate(25);
+                self.compose.apps_enter = !list.is_empty() && !exact;
+                rows.extend(list);
+                (name.to_string(), def["description"].as_str().unwrap_or("").to_string())
+            }
+            None => (label.clone(), cmd["description"].as_str().unwrap_or("").to_string()),
+        };
+        // Nothing to pick for this option: the options still to give.
+        if rows.is_empty() {
+            let mut add: Vec<&Value> = defs.iter().filter(|o| !args.iter().any(|a| o["name"].as_str() == Some(a.name.as_str()))).collect();
+            add.sort_by_key(|o| o["required"] != true);
+            rows.extend(add.into_iter().map(|o| Row::Add {
+                name: format!("{}{}", o["name"].as_str().unwrap_or(""), if o["required"] == true { "*" } else { "" }),
+                detail: o["description"].as_str().unwrap_or("").to_string(),
+            }));
+        }
+        self.compose.apps_rows = rows.len();
+        if rows.is_empty() && title.1.is_empty() {
+            return;
+        }
+        let t = self.theme.clone();
+        let n = rows.len().max(1) as i64;
+        let sel = (self.compose.apps_sel as i64 + self.compose.apps_nav as i64).rem_euclid(n) as usize;
+        self.compose.apps_sel = sel;
+        self.compose.apps_nav = 0;
+        let mut chosen = std::mem::take(&mut self.compose.apps_pick).then_some(sel);
+        // Discord's autocomplete box (as the "@" list): a 42.7 px title,
+        // 36 px rows (40 with an avatar), at most ten in view.
+        let row_h = |r: &Row| if matches!(r, Row::Value { avatar: Some(_), .. }) { 40.0 } else { 36.0 };
+        let rows_h: f32 = rows.iter().map(row_h).sum();
+        let height = 42.7 + rows_h.min(400.0) + 8.0;
+        let rect = Rect::from_min_max(pos2(composer.left() + 8.0, composer.top() - 8.0 - height), pos2(composer.right() - 16.0, composer.top() - 8.0));
+        let scroll = std::mem::take(&mut self.compose.apps_scroll);
+        egui::Area::new(egui::Id::new("command_options")).order(Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+            ui.expand_to_include_rect(rect);
+            let p = ui.painter().clone();
+            p.add(Shadow { offset: vec2(0.0, 12.0), blur: 24.0, spread: 0.0, color: Color32::from_black_alpha(61) }.as_shape(rect, 5.0));
+            p.rect_filled(rect, 5.0, t.bg_secondary);
+            p.rect_stroke(rect.expand(0.5), 5.5, Stroke::new(1.0_f32, crate::style::rgba(255, 255, 255, 20)));
+            ui.interact(rect, egui::Id::new("command_options_bg"), Sense::click());
+            let tp = p.with_clip_rect(rect.shrink(8.0));
+            let head = tp.text(pos2(rect.left() + 16.0, rect.top() + 21.3), Align2::LEFT_CENTER, &title.0, crate::style::medium(14.0), t.header_primary);
+            tp.text(pos2(head.right() + 8.0, rect.top() + 21.3), Align2::LEFT_CENTER, &title.1, FontId::proportional(14.0), t.header_secondary);
+            let list = Rect::from_min_max(pos2(rect.left() + 8.0, rect.top() + 42.7), pos2(rect.right() - 8.0, rect.bottom() - 8.0));
+            let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list).layout(egui::Layout::top_down(egui::Align::Min)));
+            ScrollArea::vertical().id_salt("command_options_rows").auto_shrink([false, false]).show(&mut lui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (i, r) in rows.iter().enumerate() {
+                    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h(r)), Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
+                        self.compose.apps_sel = i;
+                    }
+                    if i == self.compose.apps_sel {
+                        ui.painter().rect_filled(row, 3.0, t.bg_hover);
+                        if scroll {
+                            ui.scroll_to_rect(row, None);
                         }
+                    }
+                    let rp = ui.painter_at(row);
+                    let mid = row.center().y;
+                    let (x, name, detail) = match r {
+                        Row::Value { shown, detail, avatar, .. } => {
+                            let mut x = row.left() + 8.0;
+                            if let Some((url, alt)) = avatar {
+                                let av = Rect::from_min_size(pos2(x, mid - 12.0), vec2(24.0, 24.0));
+                                super::paint_avatar(ui, av, url.clone(), alt);
+                                x = av.right() + 8.0;
+                            }
+                            (x, shown.clone(), detail.clone())
+                        }
+                        Row::File(picked) => {
+                            let file = picked.as_deref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned());
+                            (row.left() + 8.0, crate::i18n::tr("Choose a file").to_string(), file.unwrap_or_default())
+                        }
+                        Row::Add { name, detail } => (row.left() + 8.0, name.clone(), detail.clone()),
                     };
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let (lr, _) = ui.allocate_exact_size(vec2(130.0, 26.0), Sense::hover());
-                        let text = if required { format!("{name}*") } else { name.clone() };
-                        ui.painter().text(lr.left_center(), Align2::LEFT_CENTER, text, strong(13.0), t.header_primary);
-                        let value = &mut d.values[idx].1;
-                        let hint = def["description"].as_str().unwrap_or("").to_string();
-                        let choices: Vec<(String, String)> = def["choices"]
-                            .as_array()
-                            .map(|a| a.iter().map(|c| (c["value"].to_string().trim_matches('"').to_string(), c["name"].as_str().unwrap_or("").to_string())).collect())
-                            .unwrap_or_default();
-                        let combo = |ui: &mut Ui, list: &[(String, String)], value: &mut String, salt: &str| {
-                            let shown = list.iter().find(|(v, _)| v == value).map(|(_, n)| n.clone()).unwrap_or_else(|| hint.clone());
-                            crate::ui::select::Select::from_id_salt((salt, name.as_str())).width(ui.available_width() - 8.0).selected_text(shown).height(240.0).show_ui(ui, |ui| {
-                                for (v, n) in list {
-                                    crate::ui::select::option_value(ui, value, v.clone(), n.as_str());
-                                }
-                            });
-                        };
-                        if !choices.is_empty() {
-                            combo(ui, &choices, value, "cmd_choice");
-                        } else if kind == 5 {
-                            let mut on = value == "true";
-                            checkbox(ui, &t, &mut on, "");
-                            *value = if on { "true".into() } else if value.is_empty() { String::new() } else { "false".into() };
-                        } else if kind == 7 {
-                            let list: Vec<(String, String)> = channels.iter().map(|(i, n)| (i.clone(), format!("#{n}"))).collect();
-                            combo(ui, &list, value, "cmd_channel");
-                        } else if kind == 8 {
-                            combo(ui, &roles, value, "cmd_role");
-                        } else if kind == 11 {
-                            // A file, sent with the command: its name in brand
-                            // colour once picked (as Discord shows it), × to drop it.
-                            let picked = (!value.is_empty()).then(|| std::path::Path::new(value.as_str()).file_name().map(|n| n.to_string_lossy().into_owned())).flatten();
-                            if let Some(file) = picked {
-                                let room = (ui.available_width() - 28.0).max(0.0);
-                                ui.allocate_ui(vec2(room, 26.0), |ui| ui.add(egui::Label::new(RichText::new(file).size(14.0).color(t.accent_text())).truncate()));
-                                let x = ui.add(egui::Label::new(RichText::new(icon::CLOSE).font(icon_font(12.0)).color(t.interactive_normal)).selectable(false).sense(Sense::click()));
-                                if x.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Remove")).clicked() {
-                                    value.clear();
-                                }
-                            } else {
-                                let w = ui.fonts(|f| f.layout_no_wrap(crate::i18n::tr("Choose a file").into(), strong(14.0), Color32::WHITE).size().x) + 24.0;
-                                if button(ui, "Choose a file", overlay(0.12), t.header_primary, vec2(w.round(), 30.0), true).clicked() {
-                                    if let Some(path) = rfd::FileDialog::new().set_title(crate::i18n::tr("Upload a file")).pick_file() {
-                                        *value = path.to_string_lossy().into_owned();
-                                    }
-                                }
-                            }
-                        } else {
-                            let hint = if matches!(kind, 6 | 9) { crate::i18n::trf("{hint} (user ID or username)", &[("hint", &hint)]) } else { hint.clone() };
-                            let r = ui.add(
-                                TextEdit::singleline(value)
-                                    .desired_width(ui.available_width())
-                                    .hint_text(RichText::new(hint).color(t.text_muted))
-                                    .font(FontId::proportional(14.0)),
-                            );
-                            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                run = true;
-                            }
-                        }
-                    });
+                    let nr = rp.text(pos2(x, mid), Align2::LEFT_CENTER, name, FontId::proportional(16.0), t.header_primary);
+                    let clip = Rect::from_min_max(pos2(nr.right() + 16.0, row.top()), row.max);
+                    p.with_clip_rect(clip.intersect(list)).text(pos2(row.right() - 8.0, mid), Align2::RIGHT_CENTER, detail, FontId::proportional(12.0), t.header_secondary);
+                    if resp.clicked() {
+                        chosen = Some(i);
+                    }
                 }
             });
-        if run {
-            match self.run_command(&d) {
-                Ok(()) => return,
-                Err(e) => self.toast(e, true),
+        });
+        let Some(row) = chosen.and_then(|i| rows.get(i)) else { return };
+        let (text, caret) = match row {
+            Row::Value { insert, .. } => match current {
+                Some(a) => splice_value(&draft, a.value.clone(), insert),
+                None => return,
+            },
+            Row::Add { name, .. } => {
+                let mut text = draft.trim_end().to_string();
+                text.push(' ');
+                text.push_str(name.trim_end_matches('*'));
+                text.push_str(": ");
+                let caret = text.chars().count();
+                (text, caret)
             }
-        }
-        if !cancel {
-            self.compose.command = Some(d);
-        }
+            Row::File(_) => {
+                let (Some(a), Some(file)) = (current, rfd::FileDialog::new().set_title(crate::i18n::tr("Upload a file")).pick_file()) else { return };
+                let shown = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if let Some(d) = self.compose.command.as_mut() {
+                    d.values.retain(|(n, _)| *n != a.name);
+                    d.values.push((a.name.clone(), file.to_string_lossy().into_owned()));
+                }
+                splice_value(&draft, a.value.clone(), &shown)
+            }
+        };
+        let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
+        st.store(ctx, id);
+        self.drafts.insert(ch, text);
+        self.compose.apps_sel = 0;
+        self.compose.focus_composer = true;
+        ctx.request_repaint();
     }
 
     fn run_command(&mut self, d: &CommandDraft) -> Result<(), String> {
@@ -1708,7 +1899,20 @@ impl Patina {
             let value = match kind {
                 4 => json!(v.parse::<i64>().map_err(|_| crate::i18n::trf("{name} needs a whole number.", &[("name", &name)]))?),
                 10 => json!(v.parse::<f64>().map_err(|_| crate::i18n::trf("{name} needs a number.", &[("name", &name)]))?),
-                5 => json!(v == "true"),
+                5 => json!(matches!(v.to_lowercase().as_str(), "true" | "yes" | "1")),
+                7 => {
+                    let name = v.trim_start_matches("<#").trim_end_matches('>').trim_start_matches('#');
+                    let found = name.chars().all(|c| c.is_ascii_digit()).then(|| name.to_string()).or_else(|| {
+                        self.store.channels.values().find(|c| c.guild_id == guild && c.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))).map(|c| c.id.to_string())
+                    });
+                    json!(found.ok_or(crate::i18n::trf("Couldn't find a channel called {name}.", &[("name", &name)]))?)
+                }
+                8 => {
+                    let name = v.trim_start_matches("<@&").trim_end_matches('>').trim_start_matches('@');
+                    let roles = guild.and_then(|g| self.store.guilds.get(&g)).map(|g| g.guild.roles.clone()).unwrap_or_default();
+                    let found = name.chars().all(|c| c.is_ascii_digit()).then(|| name.to_string()).or_else(|| roles.iter().find(|r| r.name.eq_ignore_ascii_case(name)).map(|r| r.id.to_string()));
+                    json!(found.ok_or(crate::i18n::trf("Couldn't find a role called {name}.", &[("name", &name)]))?)
+                }
                 11 => {
                     let path = std::path::PathBuf::from(d.values.iter().find(|(n, _)| n == name).map_or(v, |(_, v)| v.as_str()));
                     let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
@@ -1721,13 +1925,15 @@ impl Patina {
                         json!(id)
                     } else {
                         let lower = id.to_lowercase();
-                        let found = self.store.users.values().find(|u| u.username.to_lowercase() == lower || u.display_name().to_lowercase() == lower);
+                        // ("name#1234" for an account that still has a tag.)
+                        let bare = lower.split_once('#').map_or(lower.as_str(), |(n, _)| n);
+                        let found = self.store.users.values().find(|u| u.username.to_lowercase() == lower || u.username.to_lowercase() == bare || u.display_name().to_lowercase() == lower);
                         json!(found.map(|u| u.id.to_string()).ok_or(crate::i18n::trf("Couldn't find a user called {id}.", &[("id", &id)]))?)
                     }
                 }
                 _ if !def["choices"].is_null() => def["choices"]
                     .as_array()
-                    .and_then(|a| a.iter().find(|c| c["value"].to_string().trim_matches('"') == v))
+                    .and_then(|a| a.iter().find(|c| c["value"].to_string().trim_matches('"') == v || c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(v))))
                     .map(|c| c["value"].clone())
                     .unwrap_or(json!(v)),
                 _ => json!(v),
@@ -1840,6 +2046,25 @@ mod tests {
 
     fn labels(list: &[CommandEntry], q: &str) -> Vec<String> {
         list.iter().filter(|e| entry_matches(e, q)).map(|e| e.label()).collect()
+    }
+
+    #[test]
+    fn commands_are_typed_in_the_box() {
+        use super::{command_args, command_values};
+        use serde_json::json;
+        let names = vec!["user".to_string(), "reason".to_string()];
+        let text = "/ban user: ash reason: too loud: really";
+        let args = command_args(text, "/ban", &names).unwrap();
+        assert_eq!(args.iter().map(|a| (a.name.as_str(), &text[a.value.clone()])).collect::<Vec<_>>(), vec![("user", "ash"), ("reason", "too loud: really")]);
+        // Right after a tag the value is empty, where it would start.
+        let args = command_args("/ban user: ", "/ban", &names).unwrap();
+        assert_eq!(args[0].value, 11..11);
+        // The command taken out of the box: no longer a command.
+        assert_eq!(command_args("/ba", "/ban", &names), None);
+        assert_eq!(command_args("/banned", "/ban", &names), None);
+        // Text before any option goes to the first one.
+        let defs = vec![json!({ "name": "message", "type": 3 })];
+        assert_eq!(command_values("/shrug hi there", "/shrug", &defs), vec![("message".to_string(), "hi there".to_string())]);
     }
 
     #[test]

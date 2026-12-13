@@ -37,43 +37,23 @@ impl Patina {
         })
     }
 
-    /// A thread's own member list: asked of Discord when it opens and again
-    /// every half minute while it shows.
-    fn load_thread_members(&mut self, thread: Id, guild: Id) {
-        let tag = format!("thread-members:{thread}");
-        match self.api_take(&tag) {
-            Some(Ok(v)) => {
-                let list = self.store.thread_member_list(guild, &v);
-                self.thread_member_lists.insert(thread, (Some(list), std::time::Instant::now()));
-            }
-            Some(Err(e)) => {
-                log::warn!("thread {thread}: couldn't load its members: {e}");
-                self.thread_member_lists.insert(thread, (None, std::time::Instant::now()));
-            }
-            None => {}
-        }
-        let stale = self.thread_member_lists.get(&thread).is_none_or(|(_, at)| at.elapsed() > std::time::Duration::from_secs(30));
-        if stale && !self.api_busy(&tag) {
-            self.api(&tag, reqwest::Method::GET, format!("/channels/{thread}/thread-members?with_member=true&limit=100"), None);
-            if let Some((_, at)) = self.thread_member_lists.get_mut(&thread) {
-                *at = std::time::Instant::now();
-            }
-        }
-        if self.api_busy(&tag) {
-            self.ctx.request_repaint_after(std::time::Duration::from_millis(200));
-        }
-    }
-
     pub fn member_list_ui(&mut self, ui: &mut Ui) {
         let t = self.theme.clone();
         let Some(ch) = self.current_channel.map(|c| self.store.member_list_channel(c)) else { return };
         let Some((gid, list_id)) = self.store.list_id_for(ch) else { return };
         // A thread (a forum post) lists only its own members, as in Discord.
         let thread = self.current_channel.filter(|c| self.store.channels.get(c).is_some_and(|c| discord::model::channel_kind::is_thread(c.kind)));
+        // (It comes over the gateway, asked for with the channel's list:
+        // THREAD_MEMBER_LIST_UPDATE. Until then stand-in rows, and the
+        // parent's list if it hasn't come in 5 s.)
+        const THREAD_LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
         if let Some(th) = thread {
-            self.load_thread_members(th, gid);
+            let (_, asked) = self.thread_member_lists.entry(th).or_insert((None, std::time::Instant::now()));
+            if asked.elapsed() < THREAD_LIST_WAIT {
+                self.ctx.request_repaint_after(THREAD_LIST_WAIT - asked.elapsed());
+            }
         }
-        let thread_list = thread.map(|th| self.thread_member_lists.get(&th).map(|(l, _)| l.as_ref()));
+        let thread_list = thread.and_then(|th| self.thread_member_lists.get(&th)).map(|(l, at)| (l.as_ref(), at.elapsed() < THREAD_LIST_WAIT));
         // Borrowed, not cloned: this runs every frame.
         let roles: &[discord::model::Role] = self.store.guilds.get(&gid).map(|g| g.guild.roles.as_slice()).unwrap_or(&[]);
         let role_name = |id: &str| -> String {
@@ -95,13 +75,12 @@ impl Patina {
         };
 
         let list = match thread_list {
-            // Loaded, or still loading (stand-in rows meanwhile).
-            Some(Some(Some(l))) => Some(l),
-            Some(None) => None,
-            // Discord refused: the parent channel's list.
-            Some(Some(None)) | None => self.store.member_lists.get(&(gid, list_id)),
+            Some((Some(l), _)) => Some(l),
+            Some((None, true)) => None,
+            // Not a thread, or its list never came: the parent channel's.
+            _ => self.store.member_lists.get(&(gid, list_id)),
         };
-        let paged = !matches!(thread_list, Some(Some(Some(_))));
+        let paged = !matches!(thread_list, Some((Some(_), _)));
         let show_member_count = self.plugins.enabled("MemberCount").is_some_and(|e| e.settings.bool("memberList"));
         let platform_icons = self.plugins.enabled("PlatformIndicators").is_some_and(|e| e.settings.bool("list"));
         let role_headers = self.plugins.enabled(plugins::plugins::role_color_everywhere::ID).is_some_and(|e| {

@@ -92,8 +92,9 @@ pub enum Command {
     /// (`stranger`: the request was confirmed as a stranger's).
     AddFriendSolved { user: Id, captcha: discord::model::CaptchaAnswer, stranger: bool },
     /// Subscribe to a server's member list for a channel (op 37), first
-    /// `windows` × 100 rows.
-    SubscribeMembers { guild: Id, channel: Id, windows: usize },
+    /// `windows` × 100 rows; and to a thread's own member list (a forum
+    /// post's), which Discord sends as THREAD_MEMBER_LIST_UPDATE.
+    SubscribeMembers { guild: Id, channel: Id, windows: usize, thread: Option<Id> },
     /// Ask for a server's events as they happen without opening it (the
     /// server of the call you're in): see `guild_subscription`.
     SubscribeGuild(Id),
@@ -360,14 +361,17 @@ pub enum Event {
 /// closed with 4002 (and again after every reconnect).
 pub const MAX_MEMBER_WINDOWS: usize = 3;
 
-/// Op 37: lazy guild subscription (member list + typing) for one channel.
-pub fn member_subscription(guild: Id, channel: Id, windows: usize) -> serde_json::Value {
+/// Op 37: lazy guild subscription (member list + typing) for one channel,
+/// and the member list of the thread open in it, as Discord's client asks
+/// for it (a user account may not read `/channels/{thread}/thread-members`).
+pub fn member_subscription(guild: Id, channel: Id, windows: usize, thread: Option<Id>) -> serde_json::Value {
+    let threads: Vec<String> = thread.iter().map(|t| t.to_string()).collect();
     let ranges: Vec<[usize; 2]> = (0..windows.clamp(1, MAX_MEMBER_WINDOWS)).map(|i| [i * 100, i * 100 + 99]).collect();
     serde_json::json!({
         "op": 37,
         "d": { "subscriptions": { guild.to_string(): {
             "typing": true, "threads": true, "activities": true, "member_updates": false,
-            "members": [], "channels": { channel.to_string(): ranges }, "thread_member_lists": [],
+            "members": [], "channels": { channel.to_string(): ranges }, "thread_member_lists": threads,
         } } }
     })
 }
@@ -426,7 +430,7 @@ impl Emitter {
                 "READY" | "READY_SUPPLEMENTAL" | "RESUMED" | "VOICE_CHANNEL_EFFECT_SEND" => Some(0),
                 "MESSAGE_CREATE" | "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" | "MESSAGE_ACK"
                 | "TYPING_START" | "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "CHANNEL_DELETE" | "CHANNEL_RECIPIENT_ADD" | "CHANNEL_RECIPIENT_REMOVE" | "THREAD_CREATE" | "THREAD_UPDATE" | "THREAD_DELETE" | "CHANNEL_PINS_UPDATE"
-                | "GUILD_CREATE" | "GUILD_DELETE" | "GUILD_MEMBERS_CHUNK" | "GUILD_MEMBER_LIST_UPDATE"
+                | "GUILD_CREATE" | "GUILD_DELETE" | "GUILD_MEMBERS_CHUNK" | "GUILD_MEMBER_LIST_UPDATE" | "THREAD_MEMBER_LIST_UPDATE"
                 | "VOICE_STATE_UPDATE" | "VOICE_SERVER_UPDATE" | "CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE"
                 | "STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_UPDATE" | "STREAM_DELETE"
                 | "RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE"
@@ -991,9 +995,9 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     let _ = http.ack_manual(channel, msg, mentions).await;
                 });
             }
-            Command::SubscribeMembers { guild, channel, windows } => {
+            Command::SubscribeMembers { guild, channel, windows, thread } => {
                 if let Some(g) = &gateway {
-                    let _ = g.send(GatewayCommand::Send(member_subscription(guild, channel, windows)));
+                    let _ = g.send(GatewayCommand::Send(member_subscription(guild, channel, windows, thread)));
                 }
             }
             Command::SubscribeGuild(guild) => {

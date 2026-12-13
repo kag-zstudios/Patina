@@ -346,9 +346,37 @@ fn paint_rtl_selection(ui: &Ui, slot: egui::layers::ShapeIdx, out: &egui::text_e
     }
 }
 
-/// Message-box layout: normal text, and for each emoji an invisible run one
-/// picture wide (the picture is painted on top by [`paint_composer_emoji`]).
-fn composer_layout(ui: &Ui, text: &str, font: FontId, color: Color32, wrap: f32) -> egui::text::LayoutJob {
+/// Links in message-box text: byte ranges of each "http(s)://…" word.
+fn composer_link_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for word in text.split_inclusive(char::is_whitespace) {
+        let w = word.trim_end();
+        if (w.starts_with("https://") || w.starts_with("http://")) && w.len() > "https://".len() {
+            // (A sentence's closing punctuation isn't part of the link.)
+            let end = w.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']).len();
+            out.push(at..at + end);
+        }
+        at += word.len();
+    }
+    out
+}
+
+/// How a stretch of the message box is drawn besides plain text.
+#[derive(Clone, Copy)]
+enum Mark {
+    Mention,
+    Link,
+    /// A picked slash command's "/name", and its options' "name:" tags.
+    Command,
+    Option,
+}
+
+/// Message-box layout: normal text, mentions as Discord's tinted chips and
+/// links in the link colour (`marks`: byte ranges), and for each emoji an
+/// invisible run one picture wide (the picture is painted on top by
+/// [`paint_composer_emoji`]).
+fn composer_layout(ui: &Ui, text: &str, font: FontId, color: Color32, wrap: f32, marks: &[(std::ops::Range<usize>, Mark)], t: &crate::style::Theme) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap;
     let normal = egui::TextFormat::simple(font.clone(), color);
@@ -359,23 +387,50 @@ fn composer_layout(ui: &Ui, text: &str, font: FontId, color: Color32, wrap: f32)
         line_height: Some(row_h),
         ..Default::default()
     };
-    let chars: Vec<char> = text.chars().collect();
+    // (With typing effects the letters are painted elsewhere: only the
+    // mention's tint shows here then.)
+    let shown = |c: Color32| if color == Color32::TRANSPARENT { Color32::TRANSPARENT } else { c };
+    let a = t.accent;
+    let mention = egui::TextFormat {
+        color: shown(t.brand_shade(if t.gradient.is_some() { Color32::from_rgb(187, 200, 255) } else { Color32::from_rgb(169, 187, 255) })),
+        background: crate::style::rgba(a.r(), a.g(), a.b(), 61),
+        ..normal.clone()
+    };
+    let link = egui::TextFormat { color: shown(t.text_link), ..normal.clone() };
+    let command = egui::TextFormat { font_id: crate::style::medium(font.size), color: shown(t.header_primary), ..normal.clone() };
+    let option = egui::TextFormat { color: shown(t.header_secondary), background: crate::style::overlay(0.24), ..normal.clone() };
+    let format_at = |byte: usize| match marks.iter().find(|(r, _)| r.contains(&byte)) {
+        Some((_, Mark::Mention)) => &mention,
+        Some((_, Mark::Link)) => &link,
+        Some((_, Mark::Command)) => &command,
+        Some((_, Mark::Option)) => &option,
+        None => &normal,
+    };
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
     let spans = composer_emoji_spans(text);
     let (mut i, mut k) = (0, 0);
     while i < chars.len() {
         match spans.get(k) {
             Some(&(s, n, _)) if s == i => {
                 // The gap goes before the (invisible) characters.
-                let span: String = chars[s..s + n].iter().collect();
+                let span: String = chars[s..s + n].iter().map(|(_, c)| c).collect();
                 job.append(&span, COMPOSER_EMOJI, hidden.clone());
                 i = s + n;
                 k += 1;
             }
             next => {
+                // Plain text up to the next emoji, a run per look.
                 let end = next.map(|s| s.0).unwrap_or(chars.len());
-                let run: String = chars[i..end].iter().collect();
-                job.append(&run, 0.0, normal.clone());
-                i = end;
+                while i < end {
+                    let f = format_at(chars[i].0);
+                    let mut j = i + 1;
+                    while j < end && std::ptr::eq(format_at(chars[j].0), f) {
+                        j += 1;
+                    }
+                    let run: String = chars[i..j].iter().map(|(_, c)| c).collect();
+                    job.append(&run, 0.0, f.clone());
+                    i = j;
+                }
             }
         }
     }
@@ -2785,11 +2840,19 @@ impl Patina {
 
     /// `<@user> ` at the end of the chat's draft, and the box focused.
     pub(super) fn insert_mention(&mut self, ch: Id, user: Id) {
+        // "@username", as the "@" list puts it (it's sent as `<@id>`), so the
+        // box shows a mention rather than a raw id.
+        let tag = self.store.users.get(&user).map(super::mentions::user_tag);
+        let known = tag.as_ref().is_some_and(|tag| self.mention_names(ch, &format!("@{tag}")).spans(&format!("@{tag}")).len() == 1);
+        let text = match tag.filter(|_| known) {
+            Some(tag) => format!("@{tag} "),
+            None => format!("<@{user}> "),
+        };
         let draft = self.drafts.entry(ch).or_default();
         if !draft.is_empty() && !draft.ends_with(' ') {
             draft.push(' ');
         }
-        draft.push_str(&format!("<@{user}> "));
+        draft.push_str(&text);
         self.compose.focus_composer = true;
     }
 
@@ -5758,7 +5821,6 @@ fn role_open_id() -> egui::Id {
             super::paint_text_emoji(ui, &tp, pos2(lead.right(), mid), &author, FontId::new(14.0, egui::FontFamily::Name(crate::style::BOLD.into())), name_color);
         }
 
-        self.command_bar(ui, ch);
         self.schedule_bar(ui, ch);
 
         let id = egui::Id::new(("composer", ch.0));
@@ -5794,6 +5856,24 @@ fn role_open_id() -> egui::Id {
                     self.compose.apps_scroll = true;
                 }
                 if i.consume_key(Modifiers::NONE, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Enter) {
+                    self.compose.apps_pick = true;
+                }
+            });
+        }
+        // A picked command's list (its option's values, or the options left):
+        // arrows and Tab, and Enter only while a value is being picked.
+        let commanding = self.compose.command.as_ref().is_some_and(|d| d.channel == ch);
+        if focused && commanding && self.compose.apps_rows > 0 {
+            ui.input_mut(|i| {
+                if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    self.compose.apps_nav += 1;
+                    self.compose.apps_scroll = true;
+                }
+                if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    self.compose.apps_nav -= 1;
+                    self.compose.apps_scroll = true;
+                }
+                if i.consume_key(Modifiers::NONE, Key::Tab) || (self.compose.apps_enter && i.consume_key(Modifiers::NONE, Key::Enter)) {
                     self.compose.apps_pick = true;
                 }
             });
@@ -5965,8 +6045,23 @@ fn role_open_id() -> egui::Id {
                         (fx_style.anim, fx_style.color) = (0, 0);
                     }
                     let text_color = if fx_style.active() { Color32::TRANSPARENT } else { t.text_normal };
+                    // Names that will be sent as mentions, and links, look like
+                    // them while you type (as in Discord).
+                    let names = self.mention_names(ch, &draft);
+                    let command = self.command_shape(ch);
+                    let theme = t.clone();
                     let mut layouter = |ui: &Ui, text: &str, wrap: f32| {
-                        let job = composer_layout(ui, text, FontId::proportional(text_px()), text_color, wrap);
+                        // (A picked command's "/name" and option tags come first.)
+                        let mut marks: Vec<(std::ops::Range<usize>, Mark)> = command
+                            .as_ref()
+                            .map(|(label, opts)| super::compose_tools::command_marks(text, label, opts))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(r, head)| (r, if head { Mark::Command } else { Mark::Option }))
+                            .collect();
+                        marks.extend(names.spans(text).into_iter().map(|r| (r, Mark::Mention)));
+                        marks.extend(composer_link_spans(text).into_iter().map(|r| (r, Mark::Link)));
+                        let job = composer_layout(ui, text, FontId::proportional(text_px()), text_color, wrap, &marks, &theme);
                         ui.fonts(|f| f.layout_job(job))
                     };
                     // Typing or pasting with nothing else focused goes back into
@@ -6215,7 +6310,9 @@ fn role_open_id() -> egui::Id {
         }
         let send = send || send_clicked;
         if send && self.compose.command.as_ref().is_some_and(|d| d.channel == ch) {
-            self.submit_command(ch);
+            if self.submit_command(ch, &draft) {
+                draft.clear();
+            }
         } else if send {
             let text = draft.trim().to_string();
             // Over Discord's limit the message isn't sent and stays in the box.
@@ -7527,6 +7624,13 @@ fn forward_source(r: Option<&IncomingReference>, known: impl Fn(Id) -> bool) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn links_in_the_box_are_found() {
+        let text = "see https://x.com/a, and http://b.org. not ftp://c or https://";
+        let found: Vec<&str> = super::composer_link_spans(text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(found, vec!["https://x.com/a", "http://b.org"]);
+    }
+
     use super::*;
 
     #[test]

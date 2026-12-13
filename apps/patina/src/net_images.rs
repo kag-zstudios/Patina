@@ -16,7 +16,21 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Downloads at once, per lane (one HTTP/2 connection carries them all).
+/// Small pictures (emoji, avatars, icons, stickers, badges) have a lane of
+/// their own: in a single queue they waited behind a channel's big
+/// attachments and embeds, so emoji and avatars came in seconds late.
 const MAX_CONCURRENT: usize = 12;
+const MAX_CONCURRENT_SMALL: usize = 16;
+
+/// Is this one of Discord's small pictures, a few KB at most?
+fn is_small(url: &str) -> bool {
+    const SMALL: [&str; 11] = [
+        "/emojis/", "/avatars/", "/icons/", "/stickers/", "/badge-icons/", "/role-icons/", "/guild-tag-badges/",
+        "/avatar-decoration-presets/", "/clan-badges/", "/app-icons/", "/embed/avatars/",
+    ];
+    SMALL.iter().any(|p| url.contains(p)) || url.contains("twemoji")
+}
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// Downloaded (still compressed) image files kept in memory.
 const BYTES_BUDGET: usize = 48 * 1024 * 1024;
@@ -173,7 +187,10 @@ impl FastImages {
         let cache: Arc<Mutex<HashMap<String, Decoded>>> = Default::default();
         let _ = DECODED.set(cache.clone());
         let jobs: Jobs = Default::default();
-        for i in 0..2 {
+        // (Was 2: a channel's pictures arriving together queued up behind each
+        // other. Up to 4, leaving cores for the UI and voice.)
+        let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4));
+        for i in 0..threads {
             let (jobs, cache, ctx) = (jobs.clone(), cache.clone(), ctx.clone());
             let _ = std::thread::Builder::new().name(format!("patina-decode-{i}")).spawn(move || loop {
                 let (uri, bytes) = next_job(&jobs);
@@ -438,6 +455,8 @@ pub struct NetImages {
     client: reqwest::Client,
     runtime: tokio::runtime::Runtime,
     permits: Arc<tokio::sync::Semaphore>,
+    /// The small pictures' own lane (see [`is_small`]).
+    small_permits: Arc<tokio::sync::Semaphore>,
     cache: Arc<Mutex<HashMap<String, Entry>>>,
     /// On-disk copies of downloaded images (avatars, icons, emoji…), so the
     /// next launch shows them without downloading.
@@ -644,7 +663,7 @@ impl NetImages {
         let client = reqwest::Client::builder()
             .user_agent(concat!("Patina/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(MAX_CONCURRENT)
+            .pool_max_idle_per_host(MAX_CONCURRENT + MAX_CONCURRENT_SMALL)
             // Only https addresses are fetched; a redirect can't lead to http.
             .redirect(discord::http::https_only_redirects())
             .build()
@@ -668,6 +687,7 @@ impl NetImages {
             client,
             runtime,
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
+            small_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SMALL)),
             cache,
             disk: disk.map(Arc::from),
             last_sweep: Mutex::new(Instant::now()),
@@ -700,8 +720,8 @@ impl BytesLoader for NetImages {
         cache.insert(uri.to_string(), Entry::Pending);
         drop(cache);
 
-        let (client, permits, cache, ctx, url) =
-            (self.client.clone(), self.permits.clone(), self.cache.clone(), ctx.clone(), uri.to_string());
+        let permits = if is_small(uri) { self.small_permits.clone() } else { self.permits.clone() };
+        let (client, cache, ctx, url) = (self.client.clone(), self.cache.clone(), ctx.clone(), uri.to_string());
         let disk = self.disk.clone();
         self.runtime.spawn(async move {
             // On disk from an earlier run? Then no download at all.
@@ -824,6 +844,15 @@ impl BytesLoader for NetImages {
 #[cfg(test)]
 mod decode_order_tests {
     use super::*;
+
+    #[test]
+    fn small_pictures_get_their_own_lane() {
+        assert!(is_small("https://cdn.discordapp.com/emojis/1.webp?size=48"));
+        assert!(is_small("https://cdn.discordapp.com/avatars/1/a.webp?size=80"));
+        assert!(is_small("https://cdn.discordapp.com/icons/1/a.png?size=96"));
+        assert!(!is_small("https://media.discordapp.net/attachments/1/2/cat.png?width=400&height=300"));
+        assert!(!is_small("https://images-ext-1.discordapp.net/external/x/https/example.com/a.jpg"));
+    }
 
     #[test]
     fn the_smallest_picture_is_decoded_first() {
