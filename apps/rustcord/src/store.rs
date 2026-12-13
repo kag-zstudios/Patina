@@ -2,8 +2,8 @@
 //! permissions and typing indicators.
 
 use discord::model::{
-    channel_kind, permissions, Activity, Channel, DisplayNameStyle, Guild, Id, Message, Presence, Reaction, ReactionEmoji,
-    Relationship, Role, User,
+    channel_kind, permissions, Activity, Channel, DisplayNameStyle, Guild, Id, Message, PermissionOverwrite, Presence, Reaction,
+    ReactionEmoji, Relationship, Role, User,
 };
 use discord::settings_proto::{CustomStatus, Folder};
 use serde::Deserialize;
@@ -34,6 +34,10 @@ pub struct ChannelMessages {
     pub loaded: bool,
     pub loading: bool,
     pub has_more: bool,
+    /// Opened at its first message (Rencord's JumpToTop): newer messages
+    /// than the list's last aren't loaded yet, and load page by page as the
+    /// chat is scrolled down. Live messages wait until it's back at the present.
+    pub newer: bool,
     /// Loaded before a reconnect; refetch the latest page when viewed.
     pub stale: bool,
     /// Showing the page cached on disk until the fresh one arrives.
@@ -94,9 +98,133 @@ impl ScheduledEvent {
     }
 }
 
+/// `base` with a channel's overwrites applied, Discord's way: @everyone's,
+/// then those of `roles` together (allows win), then `member`'s own.
+pub fn apply_overwrites(base: u64, ows: &[PermissionOverwrite], gid: Id, roles: &[Id], member: Option<Id>) -> u64 {
+    let mut perms = base;
+    if let Some(o) = ows.iter().find(|o| o.id == gid && !o.is_member()) {
+        perms &= !o.deny_bits();
+        perms |= o.allow_bits();
+    }
+    let (mut allow, mut deny) = (0u64, 0u64);
+    for o in ows.iter().filter(|o| !o.is_member() && o.id != gid && roles.contains(&o.id)) {
+        allow |= o.allow_bits();
+        deny |= o.deny_bits();
+    }
+    perms &= !deny;
+    perms |= allow;
+    if let Some(o) = ows.iter().find(|o| o.is_member() && Some(o.id) == member) {
+        perms &= !o.deny_bits();
+        perms |= o.allow_bits();
+    }
+    perms
+}
+
+/// What gives someone a permission ([`permission_grants`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grant {
+    /// One of their roles (@everyone's id is the server's).
+    Role(Id),
+    /// A channel overwrite letting them, for one of their roles, @everyone
+    /// (the server's id) or them by name.
+    Overwrite(Id),
+}
+
+/// Someone's permissions and where each comes from (Rencord's PermissionsViewer).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Grants {
+    /// The server's owner: every permission.
+    Owner,
+    /// Administrator, from these roles (highest first): every permission, in every channel.
+    Administrator(Vec<Id>),
+    /// Each permission they hold, lowest bit first, with what grants it
+    /// (roles highest first).
+    Each(Vec<(u64, Vec<Grant>)>),
+}
+
+/// What `user`, holding `roles`, may do in `guild`, and why: Discord's
+/// calculation (see [`apply_overwrites`]), with a channel's overwrites when
+/// `channel` gives them.
+pub fn permission_grants(guild: &Guild, user: Id, roles: &[Id], channel: Option<&[PermissionOverwrite]>) -> Grants {
+    if guild.owner_id == Some(user) {
+        return Grants::Owner;
+    }
+    let gid = guild.id;
+    let mut held: Vec<&Role> = guild.roles.iter().filter(|r| r.id == gid || roles.contains(&r.id)).collect();
+    held.sort_by_key(|r| (std::cmp::Reverse(r.position), r.id));
+    let admin: Vec<Id> = held.iter().filter(|r| r.permission_bits() & permissions::ADMINISTRATOR != 0).map(|r| r.id).collect();
+    if !admin.is_empty() {
+        return Grants::Administrator(admin);
+    }
+    let base = held.iter().fold(0, |p, r| p | r.permission_bits());
+    let perms = channel.map_or(base, |ows| apply_overwrites(base, ows, gid, roles, Some(user)));
+    let allows = |bit: u64, ids: &mut dyn Iterator<Item = Id>| -> Vec<Grant> {
+        let ows = channel.unwrap_or_default();
+        ids.filter(|id| ows.iter().any(|o| o.id == *id && o.allow_bits() & bit != 0 && o.is_member() == (*id == user)))
+            .map(Grant::Overwrite)
+            .collect()
+    };
+    let each = (0..64)
+        .map(|i| 1u64 << i)
+        .filter(|bit| perms & bit != 0)
+        .map(|bit| {
+            // The last step that let it through is what grants it.
+            let mut from = allows(bit, &mut std::iter::once(user));
+            if from.is_empty() {
+                from = allows(bit, &mut held.iter().map(|r| r.id).filter(|id| *id != gid));
+            }
+            if from.is_empty() {
+                from = allows(bit, &mut std::iter::once(gid));
+            }
+            if from.is_empty() {
+                from = held.iter().filter(|r| r.permission_bits() & bit != 0).map(|r| Grant::Role(r.id)).collect();
+            }
+            (bit, from)
+        })
+        .collect();
+    Grants::Each(each)
+}
+
+/// Who may see a channel ([`Store::channel_viewers`]): roles highest first
+/// (@everyone among them when everyone may), members let in by name, and
+/// the owner, who always may.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Viewers {
+    pub roles: Vec<Id>,
+    pub members: Vec<Id>,
+    pub owner: Option<Id>,
+}
+
+/// A list of Rencord's ServerInfo: the people you have this way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relation {
+    Friends,
+    Blocked,
+    Ignored,
+}
+
+impl Relation {
+    pub fn holds(self, r: &Relationship) -> bool {
+        match self {
+            Self::Friends => r.kind == 1,
+            Self::Blocked => r.kind == 2,
+            Self::Ignored => r.user_ignored,
+        }
+    }
+}
+
+/// [`Store::relation_members`]: who RustCord knows is in the server, and
+/// who it hasn't asked Discord about yet.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RelationMembers {
+    pub members: Vec<Id>,
+    pub unasked: Vec<Id>,
+}
+
 pub enum ChannelRow {
     Category { id: Id, name: String },
-    Channel { id: Id, name: String, kind: u8, parent: Option<Id> },
+    /// `hidden`: one you can't see, listed for Rencord's ShowHiddenChannels.
+    Channel { id: Id, name: String, kind: u8, parent: Option<Id>, hidden: bool },
     /// A thread you've joined, under its channel. `category`: the channel's
     /// category (rows fold away with it); `last`: the channel's last thread.
     Thread { id: Id, name: String, category: Option<Id>, last: bool },
@@ -121,6 +249,8 @@ pub enum ListItem {
         presence: Presence,
         /// When they started boosting the server (ISO 8601), if they do.
         boosting_since: Option<String>,
+        /// When their timeout ends (unix seconds), as the member object says.
+        timeout_until: Option<i64>,
     },
 }
 
@@ -142,6 +272,15 @@ pub struct MemberInfo {
     pub roles: Vec<Id>,
     /// The display name style they set for this server.
     pub styles: Option<DisplayNameStyle>,
+    /// When their timeout ends (unix seconds): every member object carries
+    /// it, whoever asks (Rencord's ShowHiddenThings and ShowTimeoutDuration
+    /// show it).
+    pub timeout_until: Option<i64>,
+}
+
+/// A member object's `communication_disabled_until` as unix seconds.
+pub fn member_timeout(member: &Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(member["communication_disabled_until"].as_str()?).ok().map(|t| t.timestamp())
 }
 
 /// A member object's own display name style (`display_name_styles`).
@@ -166,6 +305,7 @@ fn parse_list_item(v: &Value) -> Option<ListItem> {
         styles: member_styles(m),
         presence,
         boosting_since: m["premium_since"].as_str().map(String::from),
+        timeout_until: member_timeout(m),
     })
 }
 
@@ -322,6 +462,8 @@ pub struct Store {
     /// Your own activities (see `own_activities`): Discord sends no presence
     /// updates about yourself, only your sessions.
     pub my_activities: Vec<Activity>,
+    /// Where you're signed in, from the same sessions (PlatformIndicators).
+    pub my_client_status: discord::model::ClientStatus,
     /// Lazy member lists by (guild, list id).
     pub member_lists: HashMap<(Id, String), MemberList>,
     /// Known server members by (guild, user).
@@ -410,6 +552,33 @@ fn parse_activities(v: &Value) -> Vec<Activity> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Your platforms from your sessions, as Vencord's PlatformIndicators builds
+/// them: each session's client with its status, the best status per client
+/// (an invisible session shows nowhere, as others see it).
+fn own_client_status(sessions: &[Value]) -> discord::model::ClientStatus {
+    let rank = |s: &str| match s {
+        "online" => 3,
+        "dnd" => 2,
+        "idle" => 1,
+        _ => 0,
+    };
+    let mut out = discord::model::ClientStatus::default();
+    for s in sessions.iter().filter(|s| s["session_id"] != "all") {
+        let Some(status) = s["status"].as_str().filter(|st| rank(st) > 0) else { continue };
+        let slot = match s["client_info"]["client"].as_str() {
+            Some("desktop") => &mut out.desktop,
+            Some("mobile") => &mut out.mobile,
+            Some("web") => &mut out.web,
+            Some("embedded") => &mut out.embedded,
+            _ => continue,
+        };
+        if slot.as_deref().is_none_or(|old| rank(status) > rank(old)) {
+            *slot = Some(status.to_string());
+        }
+    }
+    out
 }
 
 /// Your own activities from your sessions (READY's `sessions`, then each
@@ -585,6 +754,13 @@ impl Store {
             let mentions = e["mention_count"].as_u64().or_else(|| e["badge_count"].as_u64()).unwrap_or(0) as u32;
             self.read_states.insert(ch, ReadState { last_read, mentions });
         }
+        log::info!(
+            "read states: {} entries, {} unread channels, {} muted servers, {} mentions",
+            self.read_states.len(),
+            self.channels.values().filter(|c| self.is_unread_with(c, self.base_perms(c.guild_id.unwrap_or_default()))).count(),
+            self.muted_guilds.len(),
+            self.read_states.values().map(|r| r.mentions).sum::<u32>()
+        );
 
         // Muted servers / channels.
         self.muted_guilds.clear();
@@ -642,6 +818,7 @@ impl Store {
         }
         let sessions = d["sessions"].as_array().map_or(&[][..], Vec::as_slice);
         self.my_activities = own_activities(sessions, self.session_id.as_deref(), self.my_status == "invisible");
+        self.my_client_status = own_client_status(sessions);
 
         if reconnect {
             for cm in self.messages.values_mut() {
@@ -1121,6 +1298,13 @@ impl Store {
         self.channel_perms(ch).map_or(true, |p| p & permissions::VIEW_CHANNEL != 0)
     }
 
+    /// A server channel you can't see: one Discord sent obfuscated, or one
+    /// your permissions keep you out of (only Rencord's ShowHiddenChannels
+    /// lists them).
+    pub fn is_hidden(&self, ch: &Channel) -> bool {
+        ch.guild_id.is_some() && (ch.flags & Channel::FLAG_OBFUSCATED != 0 || !self.can_view(ch))
+    }
+
     /// Whether you may post in a channel (DMs: yes). Unknown data errs on yes.
     pub fn can_send(&self, ch: &Channel) -> bool {
         const SEND_IN_THREADS: u64 = 1 << 38;
@@ -1201,30 +1385,55 @@ impl Store {
             Some(parent) => parent,
             None => ch,
         };
-        let mut perms = base;
-
-        let ows = &ch.permission_overwrites;
-        if ows.is_empty() {
-            return Some(perms);
-        }
-        if let Some(o) = ows.iter().find(|o| o.id == gid && !o.is_member()) {
-            perms &= !o.deny_bits();
-            perms |= o.allow_bits();
-        }
-        let (mut allow, mut deny) = (0u64, 0u64);
-        for o in ows.iter().filter(|o| !o.is_member() && o.id != gid && my_roles.contains(&o.id)) {
-            allow |= o.allow_bits();
-            deny |= o.deny_bits();
-        }
-        perms &= !deny;
-        perms |= allow;
         // (A previewed role isn't you: your own overwrite doesn't count.)
-        let own = self.viewed_role(gid).is_none();
-        if let Some(o) = ows.iter().find(|o| own && o.is_member() && o.id == me) {
-            perms &= !o.deny_bits();
-            perms |= o.allow_bits();
+        let member = self.viewed_role(gid).is_none().then_some(me);
+        Some(apply_overwrites(base, &ch.permission_overwrites, gid, my_roles, member))
+    }
+
+    /// The people you have as `relation` who are in `guild`, as far as
+    /// RustCord knows (sorted by ID), and the rest it hasn't asked about.
+    pub fn relation_members(&self, guild: Id, relation: Relation) -> RelationMembers {
+        let mut out = RelationMembers::default();
+        for r in self.relationships.values().filter(|r| relation.holds(r)) {
+            if self.members.contains_key(&(guild, r.id)) {
+                out.members.push(r.id);
+            } else if !self.members_requested.contains(&(guild, r.id)) {
+                out.unasked.push(r.id);
+            }
         }
-        Some(perms)
+        out.members.sort();
+        out.unasked.sort();
+        out
+    }
+
+    /// Who may see a server channel (or a thread's channel), from its
+    /// overwrites: the roles that let someone holding only them in, and the
+    /// members let in by name. None when Discord sent it obfuscated (its
+    /// overwrites then say nothing) or the server isn't known.
+    pub fn channel_viewers(&self, ch: &Channel) -> Option<Viewers> {
+        let ch = match ch.parent_id.filter(|_| channel_kind::is_thread(ch.kind)).and_then(|p| self.channels.get(&p)) {
+            Some(parent) => parent,
+            None => ch,
+        };
+        if ch.flags & Channel::FLAG_OBFUSCATED != 0 {
+            return None;
+        }
+        let gid = ch.guild_id?;
+        let g = &self.guilds.get(&gid)?.guild;
+        let everyone = g.roles.iter().find(|r| r.id == gid).map_or(0, Role::permission_bits);
+        let sees = |perms: u64, roles: &[Id]| {
+            perms & permissions::ADMINISTRATOR != 0
+                || apply_overwrites(perms, &ch.permission_overwrites, gid, roles, None) & permissions::VIEW_CHANNEL != 0
+        };
+        let mut roles: Vec<&Role> = g.roles.iter().filter(|r| sees(everyone | r.permission_bits(), &[r.id][..])).collect();
+        roles.sort_by_key(|r| (std::cmp::Reverse(r.position), r.id));
+        let members = ch
+            .permission_overwrites
+            .iter()
+            .filter(|o| o.is_member() && o.allow_bits() & permissions::VIEW_CHANNEL != 0)
+            .map(|o| o.id)
+            .collect();
+        Some(Viewers { roles: roles.into_iter().map(|r| r.id).collect(), members, owner: g.owner_id })
     }
 
     // ---- lookups ----------------------------------------------------------
@@ -1235,6 +1444,16 @@ impl Store {
 
     pub fn channel_label(c: &Channel) -> String {
         Self::label_with(c, |u| u.display_name())
+    }
+
+    /// [`Self::channel_label`], but "No Access" for a channel Discord sent
+    /// obfuscated (its name is a placeholder), as Discord names one.
+    pub fn list_label(c: &Channel) -> String {
+        if c.flags & Channel::FLAG_OBFUSCATED != 0 {
+            crate::i18n::tr("No Access").into()
+        } else {
+            Self::channel_label(c)
+        }
     }
 
     /// A channel's name as you see it: [`Self::channel_label`], with your
@@ -1272,6 +1491,10 @@ impl Store {
     /// NicknameUtils.getNickname): their server nickname in `guild`, else,
     /// in a DM or group DM, your friend nickname for them.
     pub fn nick_in(&self, guild: Option<Id>, channel: Option<Id>, user: Id) -> Option<String> {
+        // (EditUsers' "Disable nicknames" for them.)
+        if discord::model::user_override(user).is_some_and(|o| o.disable_nicks) {
+            return None;
+        }
         if let Some(g) = guild {
             return self.members.get(&(g, user)).and_then(|m| m.nick.clone()).filter(|n| !n.is_empty());
         }
@@ -1290,13 +1513,26 @@ impl Store {
 
     /// Visible channel rows for a guild's sidebar, in Discord's order.
     pub fn channel_rows(&self, gid: Id) -> Vec<ChannelRow> {
+        self.rows_with_hidden(gid, |_| false)
+    }
+
+    /// [`Self::channel_rows`] plus the channels you can't see that `keep`
+    /// picks (Rencord's ShowHiddenChannels), marked `hidden`.
+    pub fn rows_with_hidden(&self, gid: Id, keep: impl Fn(&Channel) -> bool) -> Vec<ChannelRow> {
         let Some(g) = self.guilds.get(&gid) else { return Vec::new() };
+        // (`can_view`, with the server-wide part worked out once for all of them.)
+        let base = self.base_perms(gid);
+        let can_view = |c: &Channel| {
+            c.flags & Channel::FLAG_OBFUSCATED == 0 && base.and_then(|b| self.channel_perms_from(c, b)).is_none_or(|p| p & permissions::VIEW_CHANNEL != 0)
+        };
+        let shown = |c: &Channel| can_view(c) || keep(c);
         let chans: Vec<&Channel> = g
             .channels
             .iter()
             .filter_map(|id| self.channels.get(id))
-            // (Discord's list: no server hub, nothing it sent RustCord blanked.)
-            .filter(|c| channel_kind::is_listed(c.kind) && c.flags & Channel::FLAG_OBFUSCATED == 0)
+            // (Discord's list: no server hub, nothing it sent RustCord blanked
+            // unless ShowHiddenChannels keeps it.)
+            .filter(|c| channel_kind::is_listed(c.kind) && (c.flags & Channel::FLAG_OBFUSCATED == 0 || keep(c)))
             .collect();
         // A channel's row, then the threads of it you're in.
         // (Grouped once: this runs every frame, for every channel.)
@@ -1310,7 +1546,7 @@ impl Store {
             list.sort_by_key(|c| std::cmp::Reverse(c.last_message_id.unwrap_or(c.id)));
         }
         let row = |c: &Channel| {
-            let mut out = vec![ChannelRow::Channel { id: c.id, name: Self::channel_label(c), kind: c.kind, parent: c.parent_id }];
+            let mut out = vec![ChannelRow::Channel { id: c.id, name: Self::list_label(c), kind: c.kind, parent: c.parent_id, hidden: !can_view(c) }];
             if let Some(list) = threads.get(&c.id) {
                 out.extend(list.iter().enumerate().map(|(i, t)| ChannelRow::Thread {
                     id: t.id,
@@ -1334,15 +1570,12 @@ impl Store {
             chans
         };
         let order = |c: &&Channel| (channel_kind::is_voice(c.kind) as u8, c.position, c.id);
-        // (`can_view`, with the server-wide part worked out once for all of them.)
-        let base = self.base_perms(gid);
-        let can_view = |c: &Channel| base.and_then(|b| self.channel_perms_from(c, b)).is_none_or(|p| p & permissions::VIEW_CHANNEL != 0);
 
         let mut rows = Vec::new();
         let mut top: Vec<&Channel> = chans
             .iter()
             .copied()
-            .filter(|c| c.kind != channel_kind::GUILD_CATEGORY && c.parent_id.is_none() && can_view(c))
+            .filter(|c| c.kind != channel_kind::GUILD_CATEGORY && c.parent_id.is_none() && shown(c))
             .collect();
         top.sort_by_key(order);
         rows.extend(top.into_iter().flat_map(&row));
@@ -1353,13 +1586,13 @@ impl Store {
             let mut children: Vec<&Channel> = chans
                 .iter()
                 .copied()
-                .filter(|c| c.parent_id == Some(cat.id) && can_view(c))
+                .filter(|c| c.parent_id == Some(cat.id) && shown(c))
                 .collect();
             if children.is_empty() {
                 continue;
             }
             children.sort_by_key(order);
-            rows.push(ChannelRow::Category { id: cat.id, name: Self::channel_label(cat) });
+            rows.push(ChannelRow::Category { id: cat.id, name: Self::list_label(cat) });
             rows.extend(children.into_iter().flat_map(&row));
         }
         rows
@@ -1958,9 +2191,9 @@ impl Store {
         // Keep the shared presence/user/member caches warm from the list.
         let mut fresh_members = Vec::new();
         for item in list.items.iter().flatten() {
-            if let ListItem::Member { user, presence, nick, roles, styles, .. } = item {
+            if let ListItem::Member { user, presence, nick, roles, styles, timeout_until, .. } = item {
                 fresh_presences.push((user.clone(), presence.clone()));
-                fresh_members.push((user.id, MemberInfo { nick: nick.clone(), roles: roles.clone(), styles: styles.clone() }));
+                fresh_members.push((user.id, MemberInfo { nick: nick.clone(), roles: roles.clone(), styles: styles.clone(), timeout_until: *timeout_until }));
             }
         }
         for (u, p) in fresh_presences {
@@ -1979,7 +2212,12 @@ impl Store {
     /// Remember a member object (`{user, nick, roles}`) from any event.
     pub fn remember_member(&mut self, guild: Id, m: &Value) {
         let Some(uid) = Id::from_value(&m["user"]["id"]).or_else(|| Id::from_value(&m["user_id"])) else { return };
-        self.members.insert((guild, uid), MemberInfo { nick: m["nick"].as_str().map(String::from), roles: ids(&m["roles"]), styles: member_styles(m) });
+        self.members.insert((guild, uid), MemberInfo { nick: m["nick"].as_str().map(String::from), roles: ids(&m["roles"]), styles: member_styles(m), timeout_until: member_timeout(m) });
+    }
+
+    /// When `user`'s timeout in `guild` ends (Unix seconds), while it lasts.
+    pub fn timeout_until(&self, guild: Option<Id>, user: Id) -> Option<i64> {
+        self.members.get(&(guild?, user))?.timeout_until.filter(|t| *t > chrono::Utc::now().timestamp())
     }
 
     /// The display name style `user` set for `guild`, when they set one.
@@ -2052,7 +2290,7 @@ impl Store {
         if let Ok(m) = User::deserialize(&member["user"]) {
             if !m.username.is_empty() {
                 if let Some(g) = Id::from_value(&v["guild_id"]) {
-                    let info = MemberInfo { nick: member["nick"].as_str().map(str::to_string), roles: ids(&member["roles"]), styles: member_styles(member) };
+                    let info = MemberInfo { nick: member["nick"].as_str().map(str::to_string), roles: ids(&member["roles"]), styles: member_styles(member), timeout_until: member_timeout(member) };
                     self.members.insert((g, m.id), info);
                 }
                 self.users.insert(m.id, m);
@@ -2217,6 +2455,15 @@ impl Store {
             self.my_status = st.to_string();
         }
         self.my_activities = own_activities(list.map_or(&[][..], Vec::as_slice), self.session_id.as_deref(), self.my_status == "invisible");
+        self.my_client_status = own_client_status(list.map_or(&[][..], Vec::as_slice));
+    }
+
+    /// Where someone is signed in; for you, from your sessions.
+    pub fn client_status_of(&self, user: Id) -> Option<&discord::model::ClientStatus> {
+        if Some(user) == self.me_id() {
+            return Some(&self.my_client_status);
+        }
+        self.presences.get(&user).map(|p| &p.client_status)
     }
 
     /// What someone is doing; for you, `my_activities`.
@@ -2269,12 +2516,32 @@ impl Store {
         }
     }
 
+    /// Whether MessageLogger has kept a deleted message or an edit in the channel.
+    pub fn has_message_logs(&self, channel: Id) -> bool {
+        self.messages.get(&channel).is_some_and(|cm| cm.list.iter().any(|m| m.meta.deleted || !m.meta.edit_history.is_empty()))
+    }
+
+    /// Rencord's MessageLogger "Clear Message Logs": drops the channel's kept
+    /// deleted messages and its edit histories. False if there were none.
+    pub fn clear_message_logs(&mut self, channel: Id) -> bool {
+        let Some(cm) = self.messages.get_mut(&channel) else { return false };
+        let before = cm.list.len();
+        cm.list.retain(|m| !m.meta.deleted);
+        let mut cleared = cm.list.len() != before;
+        for m in cm.list.iter_mut().filter(|m| !m.meta.edit_history.is_empty()) {
+            m.meta.edit_history.clear();
+            cleared = true;
+        }
+        cleared
+    }
+
     /// Insert a live message. Ignored (returns false) if the channel's history
     /// hasn't been loaded yet, so RustCord never shows a channel with a gap.
     pub fn insert_message(&mut self, mut m: Message) -> bool {
         // Messages from channels that aren't open are dropped (and their
         // authors not remembered): on a big account that's most traffic.
-        if !self.messages.get(&m.channel_id).is_some_and(|cm| cm.loaded) {
+        // (Nor while it's open far back in its history: no gap below.)
+        if !self.messages.get(&m.channel_id).is_some_and(|cm| cm.loaded && !cm.newer) {
             return false;
         }
         self.keep_thread(&mut m);
@@ -2317,6 +2584,17 @@ impl Store {
             self.keep_thread(m);
         }
         let cm = self.messages.entry(channel).or_default();
+        // Opened at its first message (JumpToTop): an older page has nothing
+        // to add, and the newest page takes the chat back to the present.
+        if cm.newer {
+            if before.is_some() {
+                cm.loading = false;
+                return;
+            }
+            cm.list.clear();
+            cm.newer = false;
+            cm.loaded = false;
+        }
         // The disk-cached page is replaced by the real one (it may have
         // messages deleted since).
         if before.is_none() && cm.from_cache {
@@ -2342,6 +2620,52 @@ impl Store {
                 Err(i) => cm.list.insert(i, m),
             }
         }
+    }
+
+    /// Rencord's JumpToTop: a page of messages after `after` arrived. After 0
+    /// it's the channel's first page, which replaces what was loaded; else
+    /// it's the next page down. Either way the list has newer messages still
+    /// to load while the page was full. False when it no longer fits (the
+    /// chat went back to the present meanwhile).
+    pub fn add_after(&mut self, channel: Id, after: Id, msgs: Vec<Message>) -> bool {
+        let first = after == Id(0);
+        let cm = self.messages.entry(channel).or_default();
+        if !first && (!cm.newer || cm.list.last().map(|m| m.id) != Some(after)) {
+            cm.loading = false;
+            return false;
+        }
+        let full = msgs.len() >= 50;
+        let mut msgs = msgs;
+        for m in &mut msgs {
+            self.users.insert(m.author.id, m.author.clone());
+            self.keep_thread(m);
+        }
+        let cm = self.messages.entry(channel).or_default();
+        if first {
+            cm.list.clear();
+            cm.has_more = false;
+            cm.from_cache = false;
+            cm.stale = false;
+        }
+        cm.newer = full;
+        cm.loaded = true;
+        cm.loading = false;
+        cm.error = None;
+        for m in msgs {
+            if let Err(i) = cm.list.binary_search_by_key(&m.id, |x| x.id) {
+                cm.list.insert(i, m);
+            }
+        }
+        true
+    }
+
+    /// Back from far up a channel's history (JumpToTop) to the present:
+    /// what's loaded goes, for its newest page to load again. False when it
+    /// was at the present already.
+    pub fn leave_history(&mut self, channel: Id) -> bool {
+        let Some(cm) = self.messages.get_mut(&channel).filter(|cm| cm.newer) else { return false };
+        *cm = ChannelMessages { viewed: cm.viewed, ..Default::default() };
+        true
     }
 
     /// Name colour from the highest coloured role, like Discord.
@@ -2374,10 +2698,13 @@ impl Store {
         let (Some(ch), Some(mid)) = (Id::from_value(&v["channel_id"]), Id::from_value(&v["message_id"])) else { return };
         let mine = self.me_id().is_some() && Id::from_value(&v["user_id"]) == self.me_id();
         let emoji = ReactionEmoji::deserialize(&v["emoji"]).unwrap_or_default();
+        // A super reaction: `burst` (and `type` 1), with the emoji's colours.
+        let burst = v["burst"].as_bool().unwrap_or(false) || v["type"].as_u64() == Some(1);
+        let colours = || Vec::<String>::deserialize(&v["burst_colors"]).unwrap_or_default();
         let Some(m) = self.message_mut(ch, mid) else { return };
         match event {
-            "MESSAGE_REACTION_ADD" => count_reaction(m, emoji, true, mine),
-            "MESSAGE_REACTION_REMOVE" => count_reaction(m, emoji, false, mine),
+            "MESSAGE_REACTION_ADD" => count_reaction(m, emoji, true, mine, burst, colours()),
+            "MESSAGE_REACTION_REMOVE" => count_reaction(m, emoji, false, mine, burst, Vec::new()),
             "MESSAGE_REACTION_REMOVE_ALL" => m.reactions.clear(),
             "MESSAGE_REACTION_REMOVE_EMOJI" => m.reactions.retain(|r| !r.emoji.same(&emoji)),
             _ => {}
@@ -2386,9 +2713,10 @@ impl Store {
 
     /// Your reaction added or taken away at once, before Discord answers
     /// (its echo then changes nothing, since yours count once).
-    pub fn my_reaction(&mut self, channel: Id, msg: Id, emoji: ReactionEmoji, add: bool) {
+    /// (`burst`: a super reaction, whose colours come with Discord's echo.)
+    pub fn my_reaction(&mut self, channel: Id, msg: Id, emoji: ReactionEmoji, add: bool, burst: bool) {
         if let Some(m) = self.message_mut(channel, msg) {
-            count_reaction(m, emoji, add, true);
+            count_reaction(m, emoji, add, true, burst, Vec::new());
         }
     }
 
@@ -2419,6 +2747,11 @@ impl Store {
         }
     }
 
+    /// Who is typing in `channel`, with the names they type under.
+    pub fn typists(&self, channel: Id) -> Vec<(Id, String)> {
+        self.typing.get(&channel).map(|l| l.iter().filter(|t| t.since.elapsed() < TYPING_TIMEOUT).map(|t| (t.user, t.name.clone())).collect()).unwrap_or_default()
+    }
+
     pub fn typing_names(&self, channel: Id) -> Vec<String> {
         self.typing
             .get(&channel)
@@ -2433,30 +2766,39 @@ impl Store {
 }
 
 /// One reaction added to or taken from `m` (`mine`: yours, which counts
-/// once however often it's reported).
-fn count_reaction(m: &mut Message, emoji: ReactionEmoji, add: bool, mine: bool) {
-    let pos = m.reactions.iter().position(|r| r.emoji.same(&emoji));
-    match (add, pos) {
-        (true, Some(i)) => {
-            let r = &mut m.reactions[i];
-            if !(mine && r.me) {
-                r.count += 1;
-                r.me |= mine;
-            }
+/// once however often it's reported). A super reaction (`burst`) counts
+/// apart from the normal ones, with its `colours`.
+fn count_reaction(m: &mut Message, emoji: ReactionEmoji, add: bool, mine: bool, burst: bool, colours: Vec<String>) {
+    let i = match m.reactions.iter().position(|r| r.emoji.same(&emoji)) {
+        Some(i) => i,
+        None if add => {
+            m.reactions.push(Reaction { emoji, ..Default::default() });
+            m.reactions.len() - 1
         }
-        (true, None) => m.reactions.push(Reaction { count: 1, me: mine, emoji }),
-        (false, Some(i)) => {
-            let r = &mut m.reactions[i];
-            if mine && !r.me {
-                return;
-            }
-            r.me &= !mine;
-            r.count = r.count.saturating_sub(1);
-            if r.count == 0 {
-                m.reactions.remove(i);
-            }
+        None => return,
+    };
+    let r = &mut m.reactions[i];
+    let (mut normal, mut bursts) = (r.normals(), r.bursts());
+    let (n, me) = if burst { (&mut bursts, &mut r.me_burst) } else { (&mut normal, &mut r.me) };
+    if add {
+        if mine && *me {
+            return;
         }
-        (false, None) => {}
+        *n += 1;
+        *me |= mine;
+        if burst && r.burst_colors.is_empty() {
+            r.burst_colors = colours;
+        }
+    } else {
+        if mine && !*me {
+            return;
+        }
+        *me &= !mine;
+        *n = n.saturating_sub(1);
+    }
+    r.set_counts(normal, bursts);
+    if r.count == 0 {
+        m.reactions.remove(i);
     }
 }
 
@@ -2464,6 +2806,66 @@ fn count_reaction(m: &mut Message, emoji: ReactionEmoji, add: bool, mine: bool) 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn clearing_message_logs_drops_deleted_messages_and_edits() {
+        let mut store = Store::default();
+        let msg = |id: u64, deleted: bool, edited: bool| {
+            let mut m = Message { id: Id(id), channel_id: Id(7), ..Default::default() };
+            m.meta.deleted = deleted;
+            if edited {
+                m.meta.edit_history.push(discord::model::PastEdit { content: "old".into(), timestamp: None });
+            }
+            m
+        };
+        store.messages.insert(Id(7), ChannelMessages { list: vec![msg(1, false, false), msg(2, true, false), msg(3, false, true)], ..Default::default() });
+        assert!(store.has_message_logs(Id(7)));
+        assert!(store.clear_message_logs(Id(7)));
+        assert!(!store.has_message_logs(Id(7)));
+        let left = &store.messages[&Id(7)].list;
+        assert_eq!(left.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1, 3]);
+        assert!(left.iter().all(|m| m.meta.edit_history.is_empty()));
+        assert!(!store.clear_message_logs(Id(7)));
+        assert!(!store.clear_message_logs(Id(8)));
+    }
+
+    #[test]
+    fn opens_at_the_first_message_and_pages_down() {
+        let msg = |id: u64| Message { id: Id(id), channel_id: Id(7), ..Default::default() };
+        let mut store = Store::default();
+        store.add_history(Id(7), None, (900..950).map(msg).collect());
+        // The first page replaces the newest one; more is below.
+        assert!(store.add_after(Id(7), Id(0), (1..=50).rev().map(msg).collect()));
+        let cm = &store.messages[&Id(7)];
+        assert!(cm.newer && !cm.has_more);
+        assert_eq!((cm.list[0].id, cm.list[49].id), (Id(1), Id(50)));
+        // Live messages wait (no gap), and a stale older page adds nothing.
+        assert!(!store.insert_message(msg(1000)));
+        store.add_history(Id(7), Some(Id(1)), vec![msg(0)]);
+        assert_eq!(store.messages[&Id(7)].list.len(), 50);
+        // A page that doesn't follow on is dropped; the next one is added.
+        assert!(!store.add_after(Id(7), Id(20), vec![msg(60)]));
+        assert!(store.add_after(Id(7), Id(50), vec![msg(51)]));
+        assert!(!store.messages[&Id(7)].newer, "a short page reaches the present");
+        assert!(store.insert_message(msg(1000)));
+        // Back to the present: everything goes, to load the newest page again.
+        assert!(store.add_after(Id(7), Id(0), (1..=50).map(msg).collect()));
+        assert!(store.leave_history(Id(7)));
+        assert!(store.messages[&Id(7)].list.is_empty() && !store.messages[&Id(7)].loaded);
+        assert!(!store.leave_history(Id(7)));
+    }
+
+    #[test]
+    fn member_objects_carry_timeouts() {
+        let mut store = Store::default();
+        let until = chrono::Utc::now() + chrono::Duration::hours(1);
+        store.remember_member(Id(1), &serde_json::json!({ "user": { "id": "2" }, "roles": [], "communication_disabled_until": until.to_rfc3339() }));
+        assert_eq!(store.timeout_until(Some(Id(1)), Id(2)), Some(until.timestamp()));
+        assert_eq!(store.timeout_until(None, Id(2)), None);
+        // Lifted: the next member object has it null.
+        store.remember_member(Id(1), &serde_json::json!({ "user": { "id": "2" }, "roles": [], "communication_disabled_until": null }));
+        assert_eq!(store.timeout_until(Some(Id(1)), Id(2)), None);
+    }
 
     fn rows(store: &Store, gid: Id) -> Vec<String> {
         store
@@ -2634,6 +3036,160 @@ mod tests {
         assert_eq!(rows(&store, gid), ["general", "  older (last)", "help", "  synced (last)"]);
     }
 
+    /// Rencord's ShowHiddenChannels: what `keep` picks of the channels you
+    /// can't see is listed where it belongs, marked hidden, an obfuscated
+    /// one (and its category) as "No Access"; nothing else changes.
+    #[test]
+    fn hidden_channels_are_listed_only_when_kept() {
+        let mut store = Store::default();
+        store.me = Some(User { id: Id(1), ..Default::default() });
+        let view = permissions::VIEW_CHANNEL.to_string();
+        let gid = store
+            .upsert_guild(&json!({
+                "id": "500", "name": "Server",
+                "roles": [{ "id": "500", "name": "@everyone", "permissions": view, "position": 0 }],
+                "channels": [
+                    { "id": "10", "type": 0, "name": "general", "position": 0 },
+                    { "id": "11", "type": 0, "name": "staff", "position": 1,
+                      "permission_overwrites": [{ "id": "500", "type": 0, "allow": "0", "deny": view }] },
+                    { "id": "12", "type": 4, "name": "___hidden___", "position": 2, "flags": 131072 },
+                    { "id": "13", "type": 2, "name": "___hidden___", "position": 0, "parent_id": "12", "flags": 131072 },
+                ],
+            }))
+            .unwrap();
+        store.my_roles.insert(gid, vec![]);
+        assert_eq!(rows(&store, gid), ["general"]);
+        let hidden = |store: &Store, keep: fn(&Channel) -> bool| -> Vec<(String, bool)> {
+            store
+                .rows_with_hidden(gid, keep)
+                .into_iter()
+                .map(|r| match r {
+                    ChannelRow::Category { name, .. } => (format!("[{name}]"), false),
+                    ChannelRow::Channel { name, hidden, .. } => (name, hidden),
+                    ChannelRow::Thread { name, .. } => (name, false),
+                })
+                .collect()
+        };
+        let all = [("general".into(), false), ("staff".into(), true), ("[No Access]".into(), false), ("No Access".into(), true)];
+        assert_eq!(hidden(&store, |_| true), all);
+        let voice_only = [("general".into(), false), ("[No Access]".into(), false), ("No Access".into(), true)];
+        assert_eq!(hidden(&store, |c| c.kind == channel_kind::GUILD_CATEGORY || channel_kind::is_voice(c.kind)), voice_only);
+    }
+
+    /// Who may see a channel, from its overwrites: roles let in (and
+    /// Administrator), members let in by name; nothing for an obfuscated one.
+    #[test]
+    fn a_channels_viewers_come_from_its_overwrites() {
+        let mut store = Store::default();
+        let view = permissions::VIEW_CHANNEL;
+        let admin = permissions::ADMINISTRATOR.to_string();
+        store.upsert_guild(&json!({
+            "id": "500", "name": "Server", "owner_id": "9",
+            "roles": [
+                { "id": "500", "name": "@everyone", "permissions": view.to_string(), "position": 0 },
+                { "id": "600", "name": "Mods", "permissions": "0", "position": 2 },
+                { "id": "601", "name": "Muted", "permissions": "0", "position": 1 },
+                { "id": "602", "name": "Admin", "permissions": admin, "position": 3 },
+            ],
+            "channels": [
+                { "id": "10", "type": 0, "name": "staff", "position": 0, "permission_overwrites": [
+                    { "id": "500", "type": 0, "allow": "0", "deny": view.to_string() },
+                    { "id": "600", "type": 0, "allow": view.to_string(), "deny": "0" },
+                    { "id": "7", "type": 1, "allow": view.to_string(), "deny": "0" },
+                ] },
+                { "id": "11", "type": 0, "name": "lobby", "position": 1, "permission_overwrites": [
+                    { "id": "601", "type": 0, "allow": "0", "deny": view.to_string() },
+                ] },
+                { "id": "12", "type": 0, "name": "___hidden___", "position": 2, "flags": 131072 },
+            ],
+        }));
+        let viewers = |id: u64| store.channel_viewers(&store.channels[&Id(id)]);
+        assert_eq!(viewers(10), Some(Viewers { roles: vec![Id(602), Id(600)], members: vec![Id(7)], owner: Some(Id(9)) }));
+        assert_eq!(viewers(11).unwrap().roles, [Id(602), Id(600), Id(500)], "every role but the one denied");
+        assert_eq!(viewers(12), None);
+    }
+
+    /// Rencord's PermissionsViewer: each permission with what grants it,
+    /// the owner and Administrator holding all of them, and in a channel the
+    /// overwrite that last let it through.
+    #[test]
+    fn permissions_say_what_grants_them() {
+        let (view, send, attach) = (permissions::VIEW_CHANNEL, permissions::SEND_MESSAGES, permissions::ATTACH_FILES);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "500", "name": "g", "owner_id": "1",
+            "roles": [
+                { "id": "500", "name": "@everyone", "permissions": (view | send).to_string(), "position": 0 },
+                { "id": "600", "name": "Helpers", "permissions": (send | attach).to_string(), "position": 1 },
+                { "id": "601", "name": "Mods", "permissions": attach.to_string(), "position": 2 },
+                { "id": "602", "name": "Admin", "permissions": permissions::ADMINISTRATOR.to_string(), "position": 3 },
+            ],
+        }))
+        .unwrap();
+        assert_eq!(permission_grants(&guild, Id(1), &[], None), Grants::Owner);
+        assert_eq!(permission_grants(&guild, Id(2), &[Id(602), Id(600)], None), Grants::Administrator(vec![Id(602)]));
+        let server = vec![
+            (view, vec![Grant::Role(Id(500))]),
+            (send, vec![Grant::Role(Id(600)), Grant::Role(Id(500))]),
+            (attach, vec![Grant::Role(Id(601)), Grant::Role(Id(600))]),
+        ];
+        assert_eq!(permission_grants(&guild, Id(2), &[Id(600), Id(601)], None), Grants::Each(server));
+
+        // A channel where @everyone can't send, Helpers may again, and
+        // member 2 alone may attach files.
+        let ows: Vec<PermissionOverwrite> = serde_json::from_value(json!([
+            { "id": "500", "type": 0, "allow": "0", "deny": (send | attach).to_string() },
+            { "id": "600", "type": 0, "allow": send.to_string(), "deny": "0" },
+            { "id": "2", "type": 1, "allow": attach.to_string(), "deny": "0" },
+        ]))
+        .unwrap();
+        let channel = vec![
+            (view, vec![Grant::Role(Id(500))]),
+            (send, vec![Grant::Overwrite(Id(600))]),
+            (attach, vec![Grant::Overwrite(Id(2))]),
+        ];
+        assert_eq!(permission_grants(&guild, Id(2), &[Id(600)], Some(&ows)), Grants::Each(channel));
+        assert_eq!(permission_grants(&guild, Id(3), &[], Some(&ows)), Grants::Each(vec![(view, vec![Grant::Role(Id(500))])]));
+    }
+
+    /// Rencord's ServerInfo reads a server's details from either READY
+    /// (the compact one keeps them under `properties`) or GUILD_UPDATE.
+    #[test]
+    fn server_details_come_from_ready_and_updates() {
+        let mut store = Store::default();
+        let gid = store
+            .upsert_guild(&json!({
+                "id": "500", "joined_at": "2024-01-02T03:04:05.000000+00:00",
+                "properties": { "name": "Server", "verification_level": 2, "vanity_url_code": "rust", "preferred_locale": "en-GB" },
+            }))
+            .unwrap();
+        let g = |store: &Store| store.guilds[&gid].guild.clone();
+        assert_eq!(g(&store).verification_level, Some(2));
+        assert_eq!(g(&store).vanity_url_code.as_deref(), Some("rust"));
+        assert_eq!(g(&store).preferred_locale.as_deref(), Some("en-GB"));
+        assert_eq!(g(&store).joined_at.as_deref(), Some("2024-01-02T03:04:05.000000+00:00"));
+        store.guild_update(&json!({ "id": "500", "verification_level": 4, "vanity_url_code": null }));
+        assert_eq!((g(&store).verification_level, g(&store).vanity_url_code), (Some(4), None));
+    }
+
+    #[test]
+    fn relations_in_a_server_and_who_to_ask_about() {
+        let mut store = Store::default();
+        let rel = |id: u64, kind: u8, user_ignored: bool| Relationship { id: Id(id), kind, user_ignored, nickname: None, user: None, since: None };
+        for r in [rel(1, 1, false), rel(2, 1, false), rel(3, 1, true), rel(4, 2, false), rel(5, 3, false), rel(6, 0, true)] {
+            store.relationships.insert(r.id, r);
+        }
+        let (g, other) = (Id(500), Id(501));
+        for (guild, user) in [(g, 1), (g, 4), (g, 6), (other, 2)] {
+            store.members.insert((guild, Id(user)), MemberInfo { nick: None, roles: vec![], styles: None, timeout_until: None });
+        }
+        store.members_requested.insert((g, Id(2)));
+        let ids = |v: &[u64]| v.iter().copied().map(Id).collect::<Vec<_>>();
+        assert_eq!(store.relation_members(g, Relation::Friends), RelationMembers { members: ids(&[1]), unasked: ids(&[3]) });
+        assert_eq!(store.relation_members(g, Relation::Blocked), RelationMembers { members: ids(&[4]), unasked: vec![] });
+        assert_eq!(store.relation_members(g, Relation::Ignored), RelationMembers { members: ids(&[6]), unasked: ids(&[3]) });
+        assert_eq!(store.relation_members(other, Relation::Friends), RelationMembers { members: ids(&[2]), unasked: ids(&[1, 3]) });
+    }
+
     /// READY's threads say which ones you're in (`member`), as Discord's
     /// JoinedThreadsStore reads them on CONNECTION_OPEN; the rest of READY
     /// (server settings included) mustn't drop them, and the next READY
@@ -2703,6 +3259,20 @@ mod tests {
         store.sessions_replace(&json!([{ "session_id": "all", "status": "online" }]));
         assert!(store.activities_of(Id(1)).is_empty(), "the game ended");
         assert!(store.activities_of(Id(2)).is_empty());
+    }
+
+    #[test]
+    fn your_platforms_come_from_your_sessions() {
+        let status = own_client_status(&[
+            json!({ "session_id": "all", "status": "dnd" }),
+            json!({ "session_id": "a", "status": "dnd", "client_info": { "client": "desktop" } }),
+            json!({ "session_id": "b", "status": "online", "client_info": { "client": "desktop" } }),
+            json!({ "session_id": "c", "status": "invisible", "client_info": { "client": "mobile" } }),
+            json!({ "session_id": "d", "status": "idle", "client_info": { "client": "web" } }),
+        ]);
+        assert_eq!(status.desktop.as_deref(), Some("online"), "the best of two desktops");
+        assert_eq!(status.mobile, None, "an invisible session shows nowhere");
+        assert_eq!(status.web.as_deref(), Some("idle"));
     }
 
     #[test]
@@ -3091,6 +3661,36 @@ mod tests {
     }
 
     #[test]
+    fn super_reactions_count_apart_from_normal_ones() {
+        let mut store = Store::default();
+        store.me = Some(User { id: Id(1), ..Default::default() });
+        // Discord's own split: 3 people, 1 of them with a super reaction.
+        let msg: Message = serde_json::from_value(json!({
+            "id": "50", "channel_id": "9",
+            "reactions": [{ "emoji": { "name": "🦀" }, "count": 3, "me": false, "me_burst": false, "burst_count": 1, "count_details": { "burst": 1, "normal": 2 }, "burst_colors": ["#ff7a00", "#ffd300"] }],
+        }))
+        .unwrap();
+        store.add_history(Id(9), None, vec![msg]);
+        let crab = ReactionEmoji { name: Some("🦀".into()), ..Default::default() };
+        let shown = |store: &Store| store.message(Id(9), Id(50)).map(|m| m.reactions.iter().map(|r| (r.normals(), r.bursts(), r.me, r.me_burst, r.count)).collect::<Vec<_>>());
+        assert_eq!(shown(&store), Some(vec![(2, 1, false, false, 3)]));
+
+        store.my_reaction(Id(9), Id(50), crab.clone(), true, true);
+        assert_eq!(shown(&store), Some(vec![(2, 2, false, true, 4)]), "yours is a super one");
+        let echo = json!({ "channel_id": "9", "message_id": "50", "user_id": "1", "emoji": { "name": "🦀" }, "burst": true, "type": 1, "burst_colors": ["#ff7a00"] });
+        store.reaction_event("MESSAGE_REACTION_ADD", &echo);
+        assert_eq!(shown(&store), Some(vec![(2, 2, false, true, 4)]), "the echo changes nothing");
+        store.reaction_event("MESSAGE_REACTION_REMOVE", &json!({ "channel_id": "9", "message_id": "50", "user_id": "2", "emoji": { "name": "🦀" }, "type": 0 }));
+        assert_eq!(shown(&store), Some(vec![(1, 2, false, true, 3)]), "a normal one taken away");
+
+        // A first super reaction brings its colours.
+        let new = json!({ "channel_id": "9", "message_id": "50", "user_id": "3", "emoji": { "name": "🔥" }, "burst": true, "burst_colors": ["#e84a1c", "#ffb300"] });
+        store.reaction_event("MESSAGE_REACTION_ADD", &new);
+        let fire = store.message(Id(9), Id(50)).and_then(|m| m.reactions.get(1).cloned()).unwrap();
+        assert_eq!((fire.normals(), fire.bursts(), fire.burst_rgb()), (0, 1, Some([0xe8, 0x4a, 0x1c])));
+    }
+
+    #[test]
     fn your_reaction_shows_before_discord_answers() {
         let mut store = Store::default();
         store.me = Some(User { id: Id(1), ..Default::default() });
@@ -3100,13 +3700,13 @@ mod tests {
         let from = |user: &str| json!({ "channel_id": "9", "message_id": "50", "user_id": user, "emoji": { "name": "🦀" } });
         let shown = |store: &Store| store.message(Id(9), Id(50)).map(|m| m.reactions.iter().map(|r| (r.count, r.me)).collect::<Vec<_>>());
 
-        store.my_reaction(Id(9), Id(50), crab.clone(), true);
+        store.my_reaction(Id(9), Id(50), crab.clone(), true, false);
         assert_eq!(shown(&store), Some(vec![(1, true)]), "shown at once");
         store.reaction_event("MESSAGE_REACTION_ADD", &from("1"));
         assert_eq!(shown(&store), Some(vec![(1, true)]), "the echo changes nothing");
         // Someone else reacts too, then Discord refuses yours: theirs stays.
         store.reaction_event("MESSAGE_REACTION_ADD", &from("2"));
-        store.my_reaction(Id(9), Id(50), crab.clone(), false);
+        store.my_reaction(Id(9), Id(50), crab.clone(), false, false);
         assert_eq!(shown(&store), Some(vec![(1, false)]));
         store.reaction_event("MESSAGE_REACTION_REMOVE", &from("1"));
         assert_eq!(shown(&store), Some(vec![(1, false)]), "a second removal of yours changes nothing");

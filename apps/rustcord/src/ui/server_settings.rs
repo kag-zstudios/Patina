@@ -64,18 +64,18 @@ const MANAGE_GUILD_EXPRESSIONS: u64 = 1 << 30;
 const CREATE_GUILD_EXPRESSIONS: u64 = 1 << 43;
 
 /// Where a permission applies: server-wide only, text channels, voice channels.
-const SERVER: u8 = 0;
-const TEXT: u8 = 1;
-const VOICE: u8 = 2;
-const BOTH: u8 = TEXT | VOICE;
+pub(super) const SERVER: u8 = 0;
+pub(super) const TEXT: u8 = 1;
+pub(super) const VOICE: u8 = 2;
+pub(super) const BOTH: u8 = TEXT | VOICE;
 
-struct PermDef {
-    bit: u64,
-    name: &'static str,
+pub(super) struct PermDef {
+    pub(super) bit: u64,
+    pub(super) name: &'static str,
     /// Name on a channel's permission page ("Manage Channel", "Manage Permissions").
-    channel_name: &'static str,
+    pub(super) channel_name: &'static str,
     desc: &'static str,
-    scope: u8,
+    pub(super) scope: u8,
 }
 
 const fn p(shift: u32, name: &'static str, desc: &'static str, scope: u8) -> PermDef {
@@ -87,7 +87,7 @@ const fn pc(shift: u32, name: &'static str, channel_name: &'static str, desc: &'
 }
 
 /// Discord's permission list, grouped and ordered like its role editor.
-const PERM_GROUPS: &[(&str, &[PermDef])] = &[
+pub(super) const PERM_GROUPS: &[(&str, &[PermDef])] = &[
     (
         "General Server Permissions",
         &[
@@ -844,6 +844,11 @@ pub enum ForumSetup {
 }
 
 impl RustCord {
+    /// Close Server Settings, if it's open.
+    pub fn close_server_settings(&self) {
+        self.ctx.data_mut(|d| d.remove::<Ss>(state_id()));
+    }
+
     /// Open Server Settings for `guild`.
     pub fn open_server_settings(&mut self, guild: Id) {
         if !self.store.guilds.contains_key(&guild) {
@@ -898,6 +903,17 @@ impl RustCord {
         let ctx = self.ctx.clone();
         if let Some(mut st) = ctx.data(|d| d.get_temp::<Ss>(state_id())) {
             st.page = page;
+            ctx.data_mut(|d| d.insert_temp(state_id(), st));
+        }
+    }
+
+    /// Open Server Settings on Roles with `role` picked, when you may.
+    pub fn open_role_settings(&mut self, guild: Id, role: Id) {
+        self.open_server_settings_at(guild, "ROLES");
+        let ctx = self.ctx.clone();
+        if let Some(mut st) = ctx.data(|d| d.get_temp::<Ss>(state_id())).filter(|st| st.page == Page::Roles) {
+            st.role_sel = Some(role);
+            st.role_tab = TAB_DISPLAY;
             ctx.data_mut(|d| d.insert_temp(state_id(), st));
         }
     }
@@ -1534,6 +1550,9 @@ impl RustCord {
             }
             Act::RemoveOverwrite(id) => {
                 let Some(c) = channel else { return };
+                if self.ss_locks_you_out(c, |ows| ows.retain(|o| o.id != id)) {
+                    return;
+                }
                 self.ss_send(st, Pending::RemoveOverwrite(id), Method::DELETE, format!("/channels/{c}/permissions/{id}"), None);
             }
             Act::SyncPerms => {
@@ -1631,6 +1650,26 @@ impl RustCord {
     }
 
     /// "Save Changes": send what changed on the page that's showing.
+    /// Discord web's lockout check, which Rencord's PermissionFreeWill lifts:
+    /// true (with a notice) when `change` to channel `c`'s overwrites would
+    /// take away your View Channel or Manage Permissions there.
+    fn ss_locks_you_out(&mut self, c: Id, change: impl FnOnce(&mut Vec<PermissionOverwrite>)) -> bool {
+        use rencord::plugins::permission_free_will as plugin;
+        if plugin::bypasses_lockout(self.rencord.enabled(plugin::ID).map(|e| &e.settings)) {
+            return false;
+        }
+        let Some(ch) = self.store.channels.get(&c) else { return false };
+        let Some(before) = self.store.channel_perms(ch) else { return false };
+        let mut after = ch.clone();
+        change(&mut after.permission_overwrites);
+        let Some(after) = self.store.channel_perms(&after) else { return false };
+        if !plugin::locks_out(before, after) {
+            return false;
+        }
+        self.toast(tr("Pretty sure you don't want to do this: you would lose View Channel or Manage Permissions in this channel."), true);
+        true
+    }
+
     fn ss_save(&mut self, st: &mut Ss) {
         if st.saving() {
             return;
@@ -1783,6 +1822,14 @@ impl RustCord {
             (Target::Channel(ch), Page::ChPerms) => {
                 let Some(e) = &st.ow else { return };
                 let d = e.cur.clone();
+                let ow = PermissionOverwrite { id: d.id, kind: json!(d.kind), allow: d.allow.to_string(), deny: d.deny.to_string() };
+                let set = |ows: &mut Vec<PermissionOverwrite>| match ows.iter_mut().find(|o| o.id == ow.id) {
+                    Some(o) => *o = ow.clone(),
+                    None => ows.push(ow.clone()),
+                };
+                if self.ss_locks_you_out(ch, set) {
+                    return;
+                }
                 let body = json!({ "type": d.kind, "allow": d.allow.to_string(), "deny": d.deny.to_string() });
                 let path = format!("/channels/{ch}/permissions/{}", d.id);
                 self.ss_send(st, Pending::SaveOverwrite(d), Method::PUT, path, Some(body));

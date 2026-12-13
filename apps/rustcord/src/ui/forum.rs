@@ -37,6 +37,27 @@ const GRID_GAP: f32 = 16.0;
 /// How long a new forum shows its admins the checklist.
 const SETUP_DAYS: u64 = 15;
 
+/// An action on a forum post, from its right-click menu (Discord's, read
+/// 2026-12-12: Mark As Read | Close/Reopen, Unlock | Edit Tags, Copy Link |
+/// Mute, Notification Settings | Delete | Follow/Unfollow | Copy Thread ID).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ForumPostAct {
+    MarkRead,
+    /// Close (archive and lock) or reopen the post.
+    Closed(bool),
+    Unlock,
+    /// Add or take one of the forum's tags.
+    ToggleTag(Id),
+    CopyLink,
+    /// Mute for this many seconds (-1: until unmuted).
+    Mute(i64),
+    /// 0 all messages, 1 @mentions, 2 nothing.
+    Notify(u8),
+    Delete,
+    Followed(bool),
+    CopyId,
+}
+
 fn strong(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(crate::style::BOLD.into()))
 }
@@ -511,9 +532,14 @@ impl RustCord {
     fn forum_view(&self, ch: &Channel) -> (bool, bool, bool) {
         let v = self.prefs.forum_views.get(&ch.id.to_string()).copied().unwrap_or_default();
         let media = ch.kind == channel_kind::GUILD_MEDIA;
+        use rencord::plugins::override_forum_defaults as ofd;
+        let (by_creation, gallery) = self
+            .rencord
+            .enabled(ofd::ID)
+            .map_or((ch.default_sort_order == Some(1), ch.default_forum_layout == Some(2)), |e| ofd::defaults(&e.settings));
         (
-            v.by_creation.unwrap_or(ch.default_sort_order == Some(1)),
-            media || v.gallery.unwrap_or(ch.default_forum_layout == Some(2)),
+            v.by_creation.unwrap_or(by_creation),
+            media || v.gallery.unwrap_or(gallery),
             v.match_all.unwrap_or(ch.default_tag_setting.as_deref() == Some("match_all")),
         )
     }
@@ -780,6 +806,138 @@ impl RustCord {
         self.forum.setup_done_at = None;
     }
 
+    /// Right-click on a forum post in the forum's list.
+    pub fn open_forum_post_menu(&mut self, post: Id, at: egui::Pos2) {
+        self.channel_menu = None;
+        self.guild_menu = None;
+        self.forum_post_menu = Some((post, at, self.ctx.cumulative_pass_nr()));
+        self.ctx.data_mut(|d| d.remove::<Vec<usize>>(super::guild_menu::sub_path_id()));
+    }
+
+    /// Discord's forum post menu (read 2026-12-12). A post is a thread; the
+    /// actions that change it need Manage Threads (or Admin / Manage
+    /// Channels), as in Discord. Copy Link, Mark As Read, Follow and Copy ID
+    /// are open to whoever can see the post.
+    fn forum_post_menu_rows(&self, post: &Channel) -> Vec<super::guild_menu::Row<ForumPostAct>> {
+        use super::guild_menu::{item, Row, MUTE_TIMES};
+        let perms = self.store.channel_perms(post).unwrap_or(0);
+        let manage = perms & (ADMINISTRATOR | MANAGE_THREADS | MANAGE_CHANNELS) != 0;
+        let forum = post.parent_id.and_then(|p| self.store.channels.get(&p));
+        let archived = post.archived();
+        let locked = post.locked();
+        let following = self.store.joined_threads.contains(&post.id);
+        let unread = self.store.is_unread(post.id);
+
+        let mut rows = vec![Row::Item {
+            glyph: None,
+            label: crate::i18n::tr("Mark As Read").into(),
+            sub: None,
+            act: ForumPostAct::MarkRead,
+            danger: false,
+            enabled: unread,
+        }];
+        rows.push(Row::Sep);
+        if manage {
+            rows.push(Row::Item {
+                glyph: None,
+                label: crate::i18n::tr(if archived { "Reopen Post" } else { "Close Post" }).into(),
+                sub: None,
+                act: ForumPostAct::Closed(!archived),
+                danger: false,
+                enabled: true,
+            });
+            if locked {
+                rows.push(item(None, crate::i18n::tr("Unlock post"), ForumPostAct::Unlock));
+            }
+        }
+        // Edit Tags: the forum's tags, the ones this post carries checked.
+        if let (Some(forum), true) = (forum, manage) {
+            if !forum.available_tags.is_empty() {
+                let tags: Vec<Row<ForumPostAct>> = forum
+                    .available_tags
+                    .iter()
+                    .map(|tag| Row::Check { glyph: None, label: crate::i18n::tr(&tag.name).into(), on: post.applied_tags.contains(&tag.id), act: ForumPostAct::ToggleTag(tag.id) })
+                    .collect();
+                rows.push(Row::Sub { glyph: None, label: crate::i18n::tr("Edit Tags").into(), sub: None, rows: tags });
+            }
+        }
+        rows.push(item(None, crate::i18n::tr("Copy Link"), ForumPostAct::CopyLink));
+        rows.push(Row::Sep);
+        let times: Vec<Row<ForumPostAct>> = MUTE_TIMES.iter().map(|(s, l)| item(None, crate::i18n::tr(l), ForumPostAct::Mute(*s))).collect();
+        rows.push(Row::Sub { glyph: None, label: crate::i18n::tr("Mute Post").into(), sub: None, rows: times });
+        let notify: Vec<Row<ForumPostAct>> = vec![
+            item(None, crate::i18n::tr("All Messages"), ForumPostAct::Notify(0)),
+            item(None, crate::i18n::tr("Only @mentions"), ForumPostAct::Notify(1)),
+            item(None, crate::i18n::tr("Nothing"), ForumPostAct::Notify(2)),
+        ];
+        rows.push(Row::Sub { glyph: None, label: crate::i18n::tr("Notification Settings").into(), sub: None, rows: notify });
+        rows.push(Row::Sep);
+        if manage {
+            rows.push(Row::Item { glyph: None, label: crate::i18n::tr("Delete Post").into(), sub: None, act: ForumPostAct::Delete, danger: true, enabled: true });
+        }
+        rows.push(item(None, crate::i18n::tr(if following { "Unfollow Post" } else { "Follow Post" }), ForumPostAct::Followed(!following)));
+        rows.push(Row::Sep);
+        rows.push(item(Some(icon::ID), crate::i18n::tr("Copy Thread ID"), ForumPostAct::CopyId));
+        rows
+    }
+
+    /// Draws the forum post menu and runs what it picks.
+    pub fn forum_post_menu_ui(&mut self, ctx: &egui::Context) {
+        let Some((post, at, opened)) = self.forum_post_menu else { return };
+        let Some(pc) = self.store.channels.get(&post).cloned() else {
+            self.forum_post_menu = None;
+            return;
+        };
+        let rows = self.forum_post_menu_rows(&pc);
+        let t = self.theme.clone();
+        let mut picked = None;
+        let mut rects = Vec::new();
+        super::guild_menu::draw_menu(ctx, &t, egui::Id::new("forum_post_menu"), at, &rows, 0, &mut picked, &mut rects);
+        let now = ctx.cumulative_pass_nr();
+        let outside = now > opened + 1
+            && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rects.iter().any(|r: &Rect| r.contains(p))));
+        if ctx.input(|i| i.key_pressed(Key::Escape)) || outside {
+            self.forum_post_menu = None;
+        } else if let Some(act) = picked {
+            self.forum_post_menu = None;
+            self.run_forum_post_act(post, act);
+        }
+    }
+
+    fn run_forum_post_act(&mut self, post: Id, act: ForumPostAct) {
+        use crate::backend::{Command, ForumPostKind};
+        match act {
+            ForumPostAct::MarkRead => self.mark_channel_read(post),
+            ForumPostAct::Closed(c) => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Closed(c) }),
+            ForumPostAct::Unlock => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Unlocked }),
+            ForumPostAct::ToggleTag(tag) => {
+                if let Some(pc) = self.store.channels.get(&post) {
+                    let mut tags: Vec<Id> = pc.applied_tags.clone();
+                    match tags.iter().position(|t| *t == tag) {
+                        Some(i) => {
+                            tags.remove(i);
+                        }
+                        None => tags.push(tag),
+                    }
+                    self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Tags(tags) });
+                }
+            }
+            ForumPostAct::CopyLink => {
+                let g = self.store.channels.get(&post).and_then(|c| c.guild_id).map_or_else(|| "@me".to_string(), |g| g.to_string());
+                self.ctx.copy_text(format!("https://discord.com/channels/{g}/{post}"));
+                self.toast(crate::i18n::tr("Link copied."), false);
+            }
+            ForumPostAct::Mute(secs) => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Notifications(2, Some(secs.max(0) as u32)) }),
+            ForumPostAct::Notify(level) => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Notifications(level, None) }),
+            ForumPostAct::Delete => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Deleted }),
+            ForumPostAct::Followed(on) => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Followed(on) }),
+            ForumPostAct::CopyId => {
+                self.ctx.copy_text(post.to_string());
+                self.toast(crate::i18n::tr("Thread ID copied."), false);
+            }
+        }
+    }
+
     /// A forum or media channel: its posts, newest activity first.
     pub(super) fn forum_ui(&mut self, ui: &mut Ui, channel: &Channel) {
         let t = self.theme.clone();
@@ -826,7 +984,7 @@ impl RustCord {
         let can_moderate = self.store.channel_perms(channel).is_none_or(|p| p & MANAGE_THREADS != 0);
         let posting = self.api_busy("forum:create");
         let title_id = egui::Id::new("forum_title");
-        let (mut open, mut reload, mut more, mut submit, mut cancel) = (None, false, false, false, false);
+        let (mut open, mut reload, mut more, mut submit, mut cancel, mut post_menu) = (None, false, false, false, false, None);
         let mut toggle_tag = None;
         let (mut view_at, mut tags_at) = (None, None);
         let mut setup_go = None;
@@ -1156,8 +1314,11 @@ impl RustCord {
                                 ui.spacing_mut().item_spacing = vec2(GRID_GAP, 0.0);
                                 for post in row {
                                     let title = Store::channel_label(post);
-                                    if grid_card(ui, &t, &self.forum_card(channel, post, &title, by_creation, thumb_px), w).clicked() {
+                                    let resp = grid_card(ui, &t, &self.forum_card(channel, post, &title, by_creation, thumb_px), w);
+                                    if resp.clicked() {
                                         open = Some(post.id);
+                                    } else if resp.secondary_clicked() {
+                                        post_menu = Some((post.id, ui.ctx().input(|i| i.pointer.interact_pos().unwrap_or_default())));
                                     }
                                 }
                             });
@@ -1166,8 +1327,11 @@ impl RustCord {
                     } else {
                         for post in posts {
                             let title = Store::channel_label(post);
-                            if post_card(ui, &t, &self.forum_card(channel, post, &title, by_creation, thumb_px)).clicked() {
+                            let resp = post_card(ui, &t, &self.forum_card(channel, post, &title, by_creation, thumb_px));
+                            if resp.clicked() {
                                 open = Some(post.id);
+                            } else if resp.secondary_clicked() {
+                                post_menu = Some((post.id, ui.ctx().input(|i| i.pointer.interact_pos().unwrap_or_default())));
                             }
                             ui.add_space(16.0);
                         }
@@ -1291,6 +1455,9 @@ impl RustCord {
             self.forum_load(ch, 0);
         } else if more {
             self.forum_load(ch, self.forum.posts.len());
+        }
+        if let Some((post, at)) = post_menu {
+            self.open_forum_post_menu(post, at);
         }
         if let Some(id) = open {
             self.select_channel(Some(id));

@@ -162,7 +162,7 @@ impl CaptchaView {
         let prefix = capability.clone();
         let view = WebViewBuilder::new()
             .with_url("https://discord.com/robots.txt")
-            .with_user_agent(discord::fingerprint::user_agent())
+            .with_user_agent(discord::client_profile::user_agent())
             .with_incognito(true)
             .with_devtools(false)
             .with_initialization_script(script(challenge, &capability))

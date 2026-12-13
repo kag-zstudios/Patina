@@ -101,6 +101,8 @@ enum Act {
     StreamFullscreen(Id),
     WatchStream(Id),
     StopWatching(Id),
+    /// BiggerStreamPreview: this picture at full size.
+    ViewStreamPreview(String),
     LocalMute(Id),
     SoundboardMute(Id),
     DisableVideo(Id),
@@ -377,6 +379,7 @@ impl RustCord {
 
     /// Draw the open voice menu (every frame, after the panels that anchor it).
     pub fn voice_menu_ui(&mut self, ctx: &egui::Context) {
+        let max_volume = self.max_volume();
         match self.api_take("voice-mod") {
             Some(Err(e)) => self.toast(crate::i18n::trf("Couldn't do that: {e}", &[("e", &e)]), true),
             Some(Ok(_)) | None => {}
@@ -440,6 +443,11 @@ impl RustCord {
         let (soundboard_mute, video_disabled) = match kind {
             VoiceMenuKind::User(uid, _) => (self.voice_ui.soundboard_muted(uid), self.voice_ui.video_disabled(uid)),
             _ => (false, false),
+        };
+        // BiggerStreamPreview: the row while someone else streams, usable once the picture is known.
+        let stream_preview = match kind {
+            VoiceMenuKind::User(uid, channel) if Some(uid) != me && self.store.voice_flags_in(channel, uid).streaming => self.menu_stream_preview(uid, channel),
+            _ => None,
         };
         // "Disable Video" is for someone in the call with you.
         let with_you = matches!(kind, VoiceMenuKind::User(uid, channel) if in_call && call_channel == Some(channel) && self.store.voice.get(&channel).is_some_and(|users| users.contains(&uid)));
@@ -628,7 +636,7 @@ impl RustCord {
                             }
                             separator(ui, &t);
                             let mut v = stream_volume.unwrap_or(100.0);
-                            let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", streamer.0)), "Stream Volume", &mut v, 200.0);
+                            let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", streamer.0)), "Stream Volume", &mut v, max_volume);
                             if changed || done {
                                 acts.push(Act::StreamVolume(streamer, v, done));
                             }
@@ -695,14 +703,20 @@ impl RustCord {
                                         acts.push(if watching_them { Act::StopWatching(uid) } else { Act::WatchStream(uid) });
                                     }
                                 }
+                                if let Some(url) = &stream_preview {
+                                    let row = ui.add_enabled_ui(url.is_some(), |ui| item_row(ui, &t, Some(crate::golive::SCREEN), "View Stream Preview", false)).inner;
+                                    if let (true, Some(url)) = (row.clicked(), url) {
+                                        acts.push(Act::ViewStreamPreview(url.clone()));
+                                    }
+                                }
                                 separator(ui, &t);
                                 let mut v = vol;
-                                let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_user_vol", uid.0)), "User Volume", &mut v, 200.0);
+                                let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_user_vol", uid.0)), "User Volume", &mut v, max_volume);
                                 if changed || done {
                                     acts.push(Act::UserVolume(uid, v, done));
                                 }
                                 if let Some(mut v) = stream_volume {
-                                    let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", uid.0)), "Stream Volume", &mut v, 200.0);
+                                    let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", uid.0)), "Stream Volume", &mut v, max_volume);
                                     if changed || done {
                                         acts.push(Act::StreamVolume(uid, v, done));
                                     }
@@ -976,6 +990,10 @@ impl RustCord {
                     self.stop_watch(uid);
                     close = true;
                 }
+                Act::ViewStreamPreview(url) => {
+                    self.view_stream_preview(url);
+                    close = true;
+                }
                 Act::LocalMute(uid) => self.toggle_local_mute(uid),
                 Act::SoundboardMute(uid) => self.toggle_soundboard_mute(uid),
                 Act::DisableVideo(uid) => self.toggle_user_video(uid),
@@ -996,12 +1014,7 @@ impl RustCord {
                 Act::Mention(uid) => {
                     // Into the chat you're looking at (the call's own chat in the call view).
                     if let Some(ch) = self.current_channel {
-                        let draft = self.drafts.entry(ch).or_default();
-                        if !draft.is_empty() && !draft.ends_with(' ') {
-                            draft.push(' ');
-                        }
-                        draft.push_str(&format!("<@{uid}> "));
-                        self.compose.focus_composer = true;
+                        self.insert_mention(ch, uid);
                     }
                     close = true;
                 }

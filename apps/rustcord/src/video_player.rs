@@ -92,6 +92,8 @@ pub struct VideoPlayer {
     pub muted: bool,
     /// Fill the window (Discord's full-screen button).
     pub fullscreen: bool,
+    /// In its own small window over everything (Rencord's PictureInPicture).
+    pub pip: bool,
 }
 
 impl Drop for VideoPlayer {
@@ -240,7 +242,7 @@ impl VideoPlayer {
                 ctx2.request_repaint();
             }
         });
-        Self { url, shared, ctl, texture: None, sink: None, audio_started: false, muted, fullscreen: false }
+        Self { url, shared, ctl, texture: None, sink: None, audio_started: false, muted, fullscreen: false, pip: false }
     }
 
     pub fn state(&self) -> VideoState {

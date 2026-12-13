@@ -19,7 +19,7 @@ pub fn is_audio(filename: &str, content_type: Option<&str>) -> bool {
 /// Decode audio bytes. Symphonia can't always sniff a bare MP3 (no ID3 tag, which
 /// is how Discord serves soundboard sounds), so retry with format hints.
 /// always pass byte length + seekable so duration + seeking work on MP3s
-fn decode(bytes: Arc<[u8]>) -> Result<Decoder<Cursor<Arc<[u8]>>>, String> {
+pub(crate) fn decode(bytes: Arc<[u8]>) -> Result<Decoder<Cursor<Arc<[u8]>>>, String> {
     if bytes.is_empty() {
         return Err("empty audio file".into());
     }
@@ -167,6 +167,11 @@ pub struct AudioPlayer {
     cue_sounds: HashMap<&'static str, Arc<[u8]>>,
     /// The looping call sound (outgoing "calling" or incoming "ringing").
     ring: Option<(Cue, Sink)>,
+    /// SecretRingToneEnabler: the secret ringtones an incoming call picks
+    /// from (empty with the plugin off), by their name in Discord's client.
+    pub secret_rings: Vec<&'static str>,
+    /// Whether they've been looked for (on disk, then from Discord) yet.
+    pub secret_rings_asked: bool,
 }
 
 /// The sounds Discord's client plays, when it plays them. They are Discord's own files,
@@ -502,6 +507,39 @@ impl AudioPlayer {
         self.cue_sounds.insert(cue.asset().0, bytes);
     }
 
+    /// SecretRingToneEnabler: load the secret ringtones kept on disk; returns
+    /// the URLs of those still to fetch.
+    pub fn load_secret_rings(&mut self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        for (name, url) in rencord::plugins::secret_ring_tone_enabler::SECRET_RINGS {
+            if self.cue_sounds.contains_key(name) {
+                continue;
+            }
+            match secret_ring_file(name).and_then(|p| std::fs::read(p).ok()).filter(|b| b.len() > 256) {
+                Some(bytes) => {
+                    self.cue_sounds.insert(name, Arc::from(bytes));
+                }
+                None => missing.push(url),
+            }
+        }
+        missing
+    }
+
+    /// A secret ringtone arrived from Discord: keep it on disk and use it.
+    pub fn secret_ring_downloaded(&mut self, name: &'static str, bytes: Arc<[u8]>) {
+        if decode(bytes.clone()).is_err() {
+            log::warn!("secret ringtone: Discord's {name} didn't decode; the usual ring plays");
+            return;
+        }
+        if let Some(path) = secret_ring_file(name) {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, &bytes[..]);
+        }
+        self.cue_sounds.insert(name, bytes);
+    }
+
     fn open_output(&mut self) -> Option<&MixerDeviceSink> {
         if self.output.is_none() {
             match DeviceSinkBuilder::open_default_sink() {
@@ -549,13 +587,28 @@ impl AudioPlayer {
             sink.stop();
         }
         let Some(cue) = cue else { return };
-        let Some(decoder) = self.cue_sounds.get(cue.asset().0).cloned().and_then(|bytes| decode(bytes).ok()) else { return };
+        // SecretRingToneEnabler: one of the secret ringtones that has arrived,
+        // picked afresh for each call as Discord picks; the usual one otherwise.
+        let secret = if cue == Cue::Ringing {
+            let ready: Vec<&'static str> = self.secret_rings.iter().copied().filter(|n| self.cue_sounds.contains_key(n)).collect();
+            use rand::seq::SliceRandom;
+            ready.choose(&mut rand::thread_rng()).copied()
+        } else {
+            None
+        };
+        let name = secret.unwrap_or(cue.asset().0);
+        let Some(decoder) = self.cue_sounds.get(name).cloned().and_then(|bytes| decode(bytes).ok()) else { return };
         let Some(output) = self.open_output() else { return };
         let sink = Sink::connect_new(output.mixer());
         sink.set_volume(cue.gain(volume));
         sink.append(decoder.repeat_infinite());
         self.ring = Some((cue, sink));
     }
+}
+
+/// Where a secret ringtone is kept, beside Discord's other sounds.
+fn secret_ring_file(name: &str) -> Option<std::path::PathBuf> {
+    crate::paths::cache_dir().map(|d| d.join("sounds").join(format!("{name}.mp3")))
 }
 
 pub fn fmt_time(d: Duration) -> String {

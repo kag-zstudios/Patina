@@ -49,6 +49,12 @@ pub fn short(url: &str) -> String {
     }
 }
 
+/// The script run in the page: `capability` prefixes what it hands RustCord, and
+/// `no_track` is Rencord's NoTrack.
+fn page_script(capability: &str, no_track: bool) -> String {
+    include_str!("login-handoff.js").replace("__RUSTCORD_LOGIN_CAPABILITY__", capability).replace("__RUSTCORD_NO_TRACK__", if no_track { "on" } else { "off" })
+}
+
 fn bounds(rect: egui::Rect, pixels_per_point: f32) -> wry::Rect {
     wry::Rect {
         position: PhysicalPosition::new((rect.left() * pixels_per_point) as i32, (rect.top() * pixels_per_point) as i32).into(),
@@ -58,8 +64,9 @@ fn bounds(rect: egui::Rect, pixels_per_point: f32) -> wry::Rect {
 
 impl LoginView {
     /// `background` shows until the page draws (no white flash). Anything the
-    /// page sends wakes `ctx`, so a login is picked up at once.
-    pub fn open(parent: &impl HasWindowHandle, ctx: &egui::Context, rect: egui::Rect, pixels_per_point: f32, background: egui::Color32) -> Result<Self, String> {
+    /// page sends wakes `ctx`, so a login is picked up at once. `no_track`:
+    /// Rencord's NoTrack is on.
+    pub fn open(parent: &impl HasWindowHandle, ctx: &egui::Context, rect: egui::Rect, pixels_per_point: f32, background: egui::Color32, no_track: bool) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         crate::linux::web_pages_available()?;
         let (send, tokens) = sync_channel(1);
@@ -67,12 +74,12 @@ impl LoginView {
         let (send_link, links) = sync_channel(8);
         let capability: String = (0..32).map(|_| format!("{:02x}", rand::random::<u8>())).collect::<String>() + ":";
         let (diag_prefix, note_prefix, env_prefix) = (format!("diag:{capability}"), format!("note:{capability}"), format!("env:{capability}"));
-        let script = include_str!("login-handoff.js").replace("__RUSTCORD_LOGIN_CAPABILITY__", &capability);
+        let script = page_script(&capability, no_track);
         let nav_link = send_link.clone();
         let (nav_ctx, popup_ctx, ipc_ctx) = (ctx.clone(), ctx.clone(), ctx.clone());
         let view = WebViewBuilder::new()
             .with_url("https://discord.com/login")
-            .with_user_agent(discord::fingerprint::user_agent())
+            .with_user_agent(discord::client_profile::user_agent())
             .with_incognito(true)
             .with_devtools(false)
             .with_background_color((background.r(), background.g(), background.b(), 255))
@@ -162,6 +169,15 @@ mod tests {
         assert_eq!(short("https://example.com/cb?code=secret&state=x#token=abc"), "https://example.com/cb");
         assert_eq!(short("not a url?token=abc"), "not a url");
         assert!(short(&format!("https://example.com/{}", "a".repeat(500))).len() <= 120);
+    }
+
+    #[test]
+    fn the_page_script_gets_its_capability_and_no_track() {
+        for no_track in [false, true] {
+            let script = page_script("abc:", no_track);
+            assert!(script.contains(r#"const capability = "abc:";"#) && !script.contains("__RUSTCORD_"));
+            assert!(script.contains(&format!(r#"const noTrack = "{}" === "on";"#, if no_track { "on" } else { "off" })));
+        }
     }
 
     #[test]

@@ -32,6 +32,15 @@ pub enum SettingKind {
         default: &'static str,
         options: &'static [(&'static str, &'static str)],
     },
+    /// A credential (an API key, a service's token): the client keeps it in
+    /// the OS credential store, never in rencord.json, and never logs it.
+    Secret {
+        placeholder: &'static str,
+    },
+    /// A button that opens `url` in your browser (nothing is stored).
+    Link {
+        url: &'static str,
+    },
 }
 
 impl SettingKind {
@@ -41,6 +50,7 @@ impl SettingKind {
             SettingKind::Text { default, .. } => SettingValue::Text(default.to_string()),
             SettingKind::Number { default, .. } => SettingValue::Number(*default),
             SettingKind::Select { default, .. } => SettingValue::Text(default.to_string()),
+            SettingKind::Secret { .. } | SettingKind::Link { .. } => SettingValue::Text(String::new()),
         }
     }
 }
@@ -80,13 +90,30 @@ impl SettingDef {
     ) -> Self {
         Self { key, label, description, kind: SettingKind::Select { default, options } }
     }
+
+    /// A credential: see [`SettingKind::Secret`].
+    pub fn secret(key: &'static str, label: &'static str, description: &'static str, placeholder: &'static str) -> Self {
+        Self { key, label, description, kind: SettingKind::Secret { placeholder } }
+    }
+
+    /// A button opening `url` in the browser: see [`SettingKind::Link`].
+    pub fn link(key: &'static str, label: &'static str, description: &'static str, url: &'static str) -> Self {
+        Self { key, label, description, kind: SettingKind::Link { url } }
+    }
 }
 
 /// A plugin's current settings: stored values with fallbacks to the defaults.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct PluginSettings {
     defs: Vec<SettingDef>,
     values: BTreeMap<String, SettingValue>,
+}
+
+/// (Credentials are left out, so a debug print can't log them.)
+impl std::fmt::Debug for PluginSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginSettings").field("values", &self.saved_values()).finish_non_exhaustive()
+    }
 }
 
 impl PluginSettings {
@@ -100,6 +127,16 @@ impl PluginSettings {
 
     pub fn values(&self) -> &BTreeMap<String, SettingValue> {
         &self.values
+    }
+
+    /// Whether `key` is a credential (kept out of rencord.json).
+    pub fn is_secret(&self, key: &str) -> bool {
+        self.defs.iter().any(|d| d.key == key && matches!(d.kind, SettingKind::Secret { .. }))
+    }
+
+    /// The values that may be written to rencord.json: all but credentials.
+    pub fn saved_values(&self) -> BTreeMap<String, SettingValue> {
+        self.values.iter().filter(|(k, _)| !self.is_secret(k)).map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
     pub fn get(&self, key: &str) -> SettingValue {

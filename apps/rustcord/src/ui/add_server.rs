@@ -318,6 +318,13 @@ impl RustCord {
             (Ok(guild), _) => {
                 log::info!("add server: {} {guild}", if matches!(request, AddServerRequest::Create(_)) { "created" } else { "joined" });
                 self.add_server = None;
+                if matches!(request, AddServerRequest::Join { .. }) && self.rencord.enabled(rencord::plugins::new_guild_settings::ID).is_some() {
+                    if self.store.guilds.contains_key(&guild) {
+                        self.apply_new_guild_settings(guild);
+                    } else {
+                        self.new_guild_pending = Some(guild);
+                    }
+                }
                 if self.store.guilds.contains_key(&guild) {
                     self.select_guild(Some(guild));
                 } else {
@@ -333,6 +340,7 @@ impl RustCord {
                     friend_name: None,
                     server: Some(request),
                     profile_save: false,
+                    invite: None,
                     challenge,
                     view: None,
                     rect: None,

@@ -407,6 +407,17 @@ fn builtin_commands() -> Vec<CommandEntry> {
     .collect()
 }
 
+/// SpotifyShareCommands' commands: no options, they send a link.
+fn spotify_commands() -> impl Iterator<Item = CommandEntry> {
+    rencord::plugins::spotify_share_commands::COMMANDS.into_iter().map(|(name, desc)| CommandEntry {
+        app: "Built-in".into(),
+        app_icon: None,
+        cmd: json!({ "name": name, "builtin": true, "description": desc, "options": [] }),
+        path: Vec::new(),
+        description: desc.to_string(),
+    })
+}
+
 /// The words that start a linked account's commands: the platform's own name
 /// first (the one listed), then what people call it ("/fortnite" for Epic
 /// Games), which show up once you start typing them.
@@ -518,6 +529,7 @@ impl RustCord {
         let guild_text = channel.guild_id.is_some() && matches!(channel.kind, 0 | 5);
         enum Pick {
             Upload,
+            Voice,
             Thread,
             Poll,
             Apps,
@@ -550,6 +562,13 @@ impl RustCord {
                             other |= r.hovered();
                             if r.clicked() {
                                 pick = Some(Pick::Upload);
+                            }
+                            if self.rencord.enabled(rencord::plugins::voice_messages::ID).is_some() {
+                                let r = menu_row(ui, &t, Some(crate::style::icon::MIC), "Send Voice Message", false, W);
+                                other |= r.hovered();
+                                if r.clicked() {
+                                    pick = Some(Pick::Voice);
+                                }
                             }
                         }
                         if guild_text && has(CREATE_PUBLIC_THREADS) {
@@ -630,6 +649,7 @@ impl RustCord {
         ctx.data_mut(|d| d.insert_temp(sub_id, sub_open));
         match pick {
             Some(Pick::Upload) => self.pick_files(ch),
+            Some(Pick::Voice) => self.voice_message_open(ch),
             Some(Pick::Thread) => {
                 self.compose.new_thread = Some(ThreadDraft { channel: ch, name: String::new(), message: String::new(), private: false, from: None, location: "Plus Button" });
             }
@@ -1299,6 +1319,38 @@ impl RustCord {
             }
         }
         entries.extend(builtin_commands());
+        if self.rencord.enabled(rencord::plugins::spotify_share_commands::ID).is_some() {
+            entries.extend(spotify_commands());
+        }
+        if self.rencord.enabled(rencord::plugins::petpet::ID).is_some() {
+            let (name, desc) = rencord::plugins::petpet::COMMAND;
+            let options: Vec<Value> = rencord::plugins::petpet::OPTIONS.iter().map(|(kind, name, desc)| json!({ "type": kind, "name": name, "description": desc })).collect();
+            entries.push(CommandEntry {
+                app: "Built-in".into(),
+                app_icon: None,
+                cmd: json!({ "name": name, "builtin": true, "description": desc, "options": options }),
+                path: Vec::new(),
+                description: desc.to_string(),
+            });
+        }
+        if self.rencord.enabled(rencord::plugins::friend_invites::ID).is_some() {
+            entries.extend(rencord::plugins::friend_invites::COMMANDS.into_iter().map(|(name, desc)| CommandEntry {
+                app: "Built-in".into(),
+                app_icon: None,
+                cmd: json!({ "name": name, "builtin": true, "friend_invites": true, "description": desc, "options": [] }),
+                path: Vec::new(),
+                description: desc.to_string(),
+            }));
+        }
+        if let Some(p) = self.rencord.enabled(rencord::plugins::custom_commands::ID) {
+            entries.extend(rencord::plugins::custom_commands::parse(&p.settings.text("commands")).into_iter().map(|c| CommandEntry {
+                app: "Built-in".into(),
+                app_icon: None,
+                description: c.text.lines().next().unwrap_or_default().to_string(),
+                cmd: json!({ "name": c.name, "tag": true, "insert": c.text }),
+                path: Vec::new(),
+            }));
+        }
         let q = draft.trim_start_matches('/').to_lowercase();
         let filter_id = egui::Id::new("apps_filter");
         let mut app_filter: Option<String> = ctx.data(|d| d.get_temp(filter_id)).flatten();
@@ -1434,10 +1486,11 @@ impl RustCord {
         self.compose.apps_scroll = false;
         let _ = area;
         ctx.data_mut(|d| d.insert_temp(filter_id, app_filter));
-        if let Some((cmd, _, _)) = chosen.as_ref().filter(|(cmd, _, _)| cmd["connection"].is_string()) {
-            // An account command: its text goes into the message box, caret
-            // after it, for you to send or keep writing. (A row with nothing
-            // to insert, such as "Loading your playlists…", does nothing.)
+        if let Some((cmd, _, _)) = chosen.as_ref().filter(|(cmd, _, _)| cmd["connection"].is_string() || cmd["tag"] == true) {
+            // An account command or a Rencord CustomCommands tag: its text goes
+            // into the message box, caret after it, for you to send or keep
+            // writing. (A row with nothing to insert, such as "Loading your
+            // playlists…", does nothing.)
             if let Some(text) = cmd["insert"].as_str() {
                 let id = egui::Id::new(("composer", ch.0));
                 let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -1604,6 +1657,18 @@ impl RustCord {
     }
 
     fn run_command(&mut self, d: &CommandDraft) -> Result<(), String> {
+        if d.cmd["builtin"].as_bool() == Some(true) && d.cmd["name"] == rencord::plugins::petpet::COMMAND.0 {
+            return self.petpet_start(d.channel, &d.values);
+        }
+        // FriendInvites: asked of Discord, answered to you only.
+        if d.cmd["friend_invites"].as_bool() == Some(true) {
+            let name = d.cmd["name"].as_str().unwrap_or("");
+            let (method, body) = rencord::plugins::friend_invites::request(name).ok_or_else(|| crate::i18n::tr("Unknown command.").to_string())?;
+            let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+            let tag = format!("{}{name}", rencord::plugins::friend_invites::TAG);
+            self.backend.send(crate::backend::Command::Api { tag, method, path: rencord::plugins::friend_invites::PATH.into(), body });
+            return Ok(());
+        }
         if d.cmd["builtin"].as_bool() == Some(true) {
             let msg = d.values.iter().find(|(n, _)| n == "message").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
             let join = |tail: &str| if msg.is_empty() { tail.to_string() } else { format!("{msg} {tail}") };
@@ -1613,6 +1678,11 @@ impl RustCord {
                 "unflip" => join("┬─┬ノ( º _ ºノ)"),
                 "me" if !msg.is_empty() => format!("_{msg}_"),
                 "spoiler" if !msg.is_empty() => format!("||{msg}||"),
+                kind @ ("track" | "album" | "artist") => self
+                    .spotify_playing
+                    .as_ref()
+                    .and_then(|p| p.link(kind))
+                    .ok_or_else(|| crate::i18n::tr("You're not listening to any music.").to_string())?,
                 _ => return Err(crate::i18n::tr("Fill in message first.").into()),
             };
             self.send_message(d.channel, text);

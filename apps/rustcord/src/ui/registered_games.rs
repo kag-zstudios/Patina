@@ -28,6 +28,7 @@ impl RustCord {
                 self.games.stop();
             }
             self.sync_detected_game();
+            self.auto_status_while_playing();
         }
         if !on {
             return;
@@ -38,6 +39,27 @@ impl RustCord {
         }
         if polled.playing {
             self.sync_detected_game();
+            self.auto_status_while_playing();
+        }
+    }
+
+    /// Rencord's AutoDNDWhilePlaying: at most one status change when a game
+    /// starts or stops.
+    fn auto_status_while_playing(&mut self) {
+        use rencord::plugins::auto_dnd_while_playing as plugin;
+        let Some(target) = self.rencord.enabled(plugin::ID).map(|e| plugin::playing_status(&e.settings)) else {
+            self.games.status_before = None;
+            return;
+        };
+        let playing = self.games.playing.is_some();
+        let current = self.store.chosen_status.clone();
+        if current.is_empty() {
+            // (Your settings haven't arrived yet.)
+            return;
+        }
+        if let Some(status) = plugin::transition(playing, &current, target, &mut self.games.status_before) {
+            let custom = self.store.my_custom.clone();
+            self.set_status(&status, custom);
         }
     }
 

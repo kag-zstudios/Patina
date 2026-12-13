@@ -65,4 +65,34 @@ impl RustCord {
             self.save_prefs();
         }
     }
+
+    /// Rencord's Experiments: READY's experiment buckets, read-only.
+    pub(super) fn experiments_tab(&mut self, ui: &mut Ui, t: &Theme) {
+        use rencord::plugins::experiments::bucket_label;
+        if self.rencord.enabled(rencord::plugins::experiments::ID).is_none() {
+            self.settings_tab = crate::app::SettingsTab::Plugins;
+            return;
+        }
+        super::settings::heading(ui, t, crate::i18n::tr("Experiments"));
+        let note = "The Discord experiments your account is in, as Discord sent them when RustCord connected. Discord names them only by a number (a hash of the name). Nothing here can be changed.";
+        ui.add(egui::Label::new(RichText::new(crate::i18n::tr(note)).size(14.0).color(t.text_muted)).wrap());
+        ui.add_space(16.0);
+        if self.ready_experiments.is_empty() {
+            ui.label(RichText::new(crate::i18n::tr("Discord sent no experiments this session.")).size(14.0).color(t.text_muted));
+            return;
+        }
+        egui::Grid::new("rencord_experiments").num_columns(3).spacing([24.0, 6.0]).striped(true).show(ui, |ui| {
+            for h in ["Hash", "Bucket", "Revision"] {
+                ui.label(RichText::new(crate::i18n::tr(h)).size(12.0).strong().color(t.text_muted));
+            }
+            ui.end_row();
+            for a in &self.ready_experiments {
+                ui.label(RichText::new(a.hash.to_string()).monospace().color(t.text_normal));
+                let bucket = if a.overridden { format!("{} ({})", bucket_label(a.bucket), crate::i18n::tr("override")) } else { bucket_label(a.bucket) };
+                ui.label(RichText::new(bucket).color(t.text_normal));
+                ui.label(RichText::new(a.revision.to_string()).color(t.text_muted));
+                ui.end_row();
+            }
+        });
+    }
 }

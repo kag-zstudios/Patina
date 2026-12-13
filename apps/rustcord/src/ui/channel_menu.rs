@@ -42,6 +42,12 @@ pub enum ChannelAct {
     /// Category, while the server's "Show All Channels" is off: add it to
     /// (true) or remove it from your channel list.
     ChannelList(bool),
+    /// Rencord's PermissionsViewer: your own permissions here.
+    ViewPermissions,
+    /// Rencord's MessageLogger: forget this channel's deleted messages and edits.
+    ClearMessageLogs,
+    /// Rencord's JumpToTop: open the channel at its first message.
+    JumpToTop,
 }
 
 impl RustCord {
@@ -56,6 +62,13 @@ impl RustCord {
     }
 
     /// Discord's channel context menu (called every frame).
+    /// Rencord's MessageLogger "Clear Message Logs", from a channel's or a DM's menu.
+    pub(super) fn clear_message_logs(&mut self, channel: Id) {
+        if self.store.clear_message_logs(channel) {
+            self.toast(crate::i18n::tr("Message logs cleared."), false);
+        }
+    }
+
     pub fn channel_menu_ui(&mut self, ctx: &egui::Context) {
         let Some((ch, at, opened)) = self.channel_menu else { return };
         let Some(rows) = self.channel_menu_rows(ch) else {
@@ -85,6 +98,10 @@ impl RustCord {
         if c.kind == channel_kind::GUILD_CATEGORY {
             return Some(self.category_menu_rows(c, guild));
         }
+        // One you can't see (Rencord's ShowHiddenChannels): nothing to do in it.
+        if self.store.is_hidden(c) {
+            return Some(vec![item(None, "Copy Link", ChannelAct::CopyLink), Row::Sep, item(Some(icon::ID), "Copy Channel ID", ChannelAct::CopyId)]);
+        }
         let voice = channel_kind::is_voice(c.kind);
         let perms = self.store.channel_perms(c).unwrap_or(0);
         let has = |p: u64| perms & p != 0;
@@ -92,6 +109,12 @@ impl RustCord {
         let mut rows = Vec::new();
 
         rows.push(Row::Item { glyph: None, label: crate::i18n::tr("Mark As Read").into(), sub: None, act: ChannelAct::MarkRead, danger: false, enabled: unread });
+        if self.rencord.enabled("MessageLogger").is_some() && self.store.has_message_logs(ch) {
+            rows.push(Row::Item { glyph: None, label: crate::i18n::tr("Clear Message Logs").into(), sub: None, act: ChannelAct::ClearMessageLogs, danger: true, enabled: true });
+        }
+        if self.rencord.enabled(rencord::plugins::jump_to_top::ID).is_some() && !voice && !channel_kind::is_forum(c.kind) {
+            rows.push(item(None, crate::i18n::tr(rencord::plugins::jump_to_top::LABEL), ChannelAct::JumpToTop));
+        }
         rows.push(Row::Sep);
         if has(permissions::CREATE_INSTANT_INVITE) {
             rows.push(item(None, if voice { "Invite to Voice" } else { "Invite to Channel" }, ChannelAct::Invite));
@@ -106,6 +129,9 @@ impl RustCord {
         // Voice channels have no Notification Settings in Discord's menu.
         if !voice {
             rows.push(self.notify_row(ch, "Use Category Default"));
+        }
+        if self.rencord.enabled(rencord::plugins::permissions_viewer::ID).is_some() {
+            rows.push(item(None, crate::i18n::tr("View Permissions"), ChannelAct::ViewPermissions));
         }
         if has(permissions::MANAGE_CHANNELS) {
             rows.push(Row::Sep);
@@ -143,7 +169,10 @@ impl RustCord {
             list.push(item(None, crate::i18n::tr("Collapse All Categories"), ChannelAct::CollapseAll));
         }
 
-        let notify = vec![self.mute_row(cat.id, "Mute Category", "Unmute Category"), self.notify_row(cat.id, "Use Server Default")];
+        let mut notify = vec![self.mute_row(cat.id, "Mute Category", "Unmute Category"), self.notify_row(cat.id, "Use Server Default")];
+        if self.rencord.enabled(rencord::plugins::permissions_viewer::ID).is_some() {
+            notify.push(item(None, crate::i18n::tr("View Permissions"), ChannelAct::ViewPermissions));
+        }
 
         // Like Discord: with Manage Channels, more than one category, and
         // not while you pick your own channels.
@@ -281,6 +310,13 @@ impl RustCord {
                 self.toast(crate::i18n::tr(if category { "Category ID copied." } else { "Channel ID copied." }), false);
             }
             ChannelAct::Collapse => self.set_category_collapsed(ch, !self.collapsed.contains(&ch)),
+            ChannelAct::ClearMessageLogs => self.clear_message_logs(ch),
+            ChannelAct::JumpToTop => self.jump_to_top(ch),
+            ChannelAct::ViewPermissions => {
+                if let (Some(guild), Some(me)) = (guild, self.store.me_id()) {
+                    self.open_permissions(guild, me, Some(ch), true);
+                }
+            }
             ChannelAct::CollapseAll => {
                 if let Some(guild) = guild {
                     for cat in self.guild_categories(guild) {

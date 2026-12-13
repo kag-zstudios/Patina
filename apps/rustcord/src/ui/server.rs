@@ -70,6 +70,8 @@ impl RustCord {
         // Security Actions / Report Raid: Community servers, moderators.
         let moderator = community && has(super::guild_menu::INCIDENT_PERMS);
         let lurking = self.store.lurking.contains(&guild);
+        let view_permissions = self.rencord.enabled(rencord::plugins::permissions_viewer::ID).is_some();
+        let server_info = self.rencord.enabled(rencord::plugins::server_info::ID).is_some();
         let mut picked: Option<GuildAct> = None;
         let mut tag_page = false;
         let medium14 = crate::style::medium(14.0);
@@ -174,6 +176,12 @@ impl RustCord {
                         }
                         pick(row(ui, icon::BELL, "Notification Settings", false, None), GuildAct::Notifications);
                         pick(row(ui, icon::SHIELD, "Privacy Settings", false, None), GuildAct::Privacy);
+                        if view_permissions {
+                            pick(row(ui, icon::SHIELD, "View Permissions", false, None), GuildAct::ViewPermissions);
+                        }
+                        if server_info {
+                            pick(row(ui, icon::CIRCLE_INFO, "Server Info", false, None), GuildAct::ServerInfo);
+                        }
                         sep(ui);
                         pick(row(ui, icon::EDIT, "Edit Per-server Profile", false, None), GuildAct::PerServerProfile);
                         pick(row(ui, icon::EYE_SLASH, "Hide Muted Channels", false, Some(hide_muted)), GuildAct::HideMuted);
@@ -336,6 +344,7 @@ impl RustCord {
                     ui.add_space(16.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(Button::new(bold(tr("Leave Server")).color(Color32::WHITE)).fill(t.danger).rounding(6.0)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.own_removals.insert(guild);
                             // (A server you're previewing is left as Discord's client leaves it.)
                             if self.store.lurking.contains(&guild) {
                                 self.stop_lurking(guild);

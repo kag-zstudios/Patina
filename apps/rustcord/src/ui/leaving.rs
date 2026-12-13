@@ -120,6 +120,40 @@ pub fn take_in_app(ctx: &egui::Context) -> Option<String> {
     ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new(IN_APP)))
 }
 
+/// Hand one of OpenInApp's app addresses to the system, which starts the app
+/// registered for its scheme. Anything else is refused: this is the narrow
+/// exception to RustCord opening web addresses only. False when it couldn't
+/// be handed over (the browser then opens the web link as before).
+pub fn open_app_uri(uri: &str) -> bool {
+    if !rencord::plugins::open_in_app::is_app_uri(uri) {
+        return false;
+    }
+    if crate::diagnostics::dev_var_os("RUSTCORD_DEV_NO_BROWSER").is_some() {
+        log::info!("dev: would open an app link ({})", crate::login_view::short(uri));
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (verb, target) = (wide("open"), wide(uri));
+        // SAFETY: both strings are NUL-terminated and outlive the call; the
+        // other pointers may be null.
+        let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+        // ShellExecute reports success as a value above 32.
+        r as usize > 32
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(uri).spawn().is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::open_url(uri)
+    }
+}
+
 /// The open link waiting for the person's answer, and the "trust" tick.
 pub struct Leaving {
     url: String,

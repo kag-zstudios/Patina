@@ -370,7 +370,13 @@ impl RustCord {
         self.voice.as_ref().is_some_and(|v| v.connected) && self.go_live.is_none() && self.golive_ui.picking.is_none()
     }
 
+    /// Your Nitro, as far as Go Live's choices go: Rencord's FakeNitro offers
+    /// Nitro's qualities to everyone.
     fn premium_type(&self) -> u8 {
+        use rencord::plugins::fake_nitro;
+        if self.rencord.enabled(fake_nitro::ID).is_some_and(|e| fake_nitro::stream_bypass(&e.settings)) {
+            return 2;
+        }
         self.store.me.as_ref().and_then(|u| u.premium_type).unwrap_or(0)
     }
 
@@ -538,6 +544,15 @@ impl RustCord {
             h.stop();
         }
         self.backend.send(Command::StreamDelete(g.key));
+        self.streamer_mode_follows(false);
+    }
+
+    /// StreamerModeOnStream: Streamer Mode is on while your stream is.
+    fn streamer_mode_follows(&mut self, live: bool) {
+        if self.prefs.streamer_mode != live && self.rencord.enabled(rencord::plugins::streamer_mode_on_stream::ID).is_some() {
+            self.prefs.streamer_mode = live;
+            self.save_prefs();
+        }
     }
 
     // ---- watching ---------------------------------------------------------------
@@ -676,6 +691,7 @@ impl RustCord {
                     }
                     // Unpause it (the official app does this right after creating).
                     self.backend.send(Command::StreamSetPaused { key: key.to_string(), paused: false });
+                    self.streamer_mode_follows(true);
                 } else if let Some(i) = watched {
                     let w = &mut self.watching[i];
                     w.setup.rtc = Some(rtc);
@@ -733,6 +749,7 @@ impl RustCord {
                         }
                         voice::set_stream_audio_apps(None);
                     }
+                    self.streamer_mode_follows(false);
                     if let Some(w) = why {
                         self.toast(crate::i18n::trf("Your stream ended: {reason}", &[("reason", &w)]), true);
                     }
@@ -1083,8 +1100,9 @@ impl RustCord {
     /// `streamer`'s stream volume (0–2), applied at once; remembered for that
     /// streamer and saved when `save` (the slider let go).
     pub fn set_watch_volume(&mut self, streamer: Id, v: f32, save: bool) {
+        let top = self.max_volume() / 100.0;
         let Some(w) = self.watching.iter_mut().find(|w| w.streamer == streamer) else { return };
-        w.volume = v.clamp(0.0, 2.0);
+        w.volume = v.clamp(0.0, top);
         if let Some(h) = &w.handle {
             h.set_volume(w.playback_volume());
         }
@@ -1216,6 +1234,19 @@ impl RustCord {
         self.golive_ui.previews.get(key).and_then(|(_, u)| u.clone())
     }
 
+    /// BiggerStreamPreview's "View Stream Preview" for `streamer`, live in `channel`:
+    /// None with the plugin off, else the picture once it's known.
+    pub fn menu_stream_preview(&mut self, streamer: Id, channel: Id) -> Option<Option<String>> {
+        self.rencord.enabled(rencord::plugins::bigger_stream_preview::ID)?;
+        let guild = self.store.channels.get(&channel).and_then(|c| c.guild_id);
+        Some(self.stream_preview(&stream_key(guild, channel, streamer)))
+    }
+
+    /// A stream's picture at full size, in the media viewer.
+    pub fn view_stream_preview(&mut self, url: String) {
+        self.viewer = Some(crate::features::MediaView { image: url.clone(), video: None, link: url, size: None });
+    }
+
     /// What `user` is doing, for stream cards and the stream header:
     /// (verb, name, picture, started at ms).
     pub fn stream_activity(&self, user: Id) -> Option<(&'static str, String, Option<String>, Option<u64>)> {
@@ -1282,6 +1313,8 @@ impl RustCord {
         // Already watching another stream of this call: Discord's "Start
         // watching multiple streams" beside Watch Stream.
         let offer_beside = !watching && self.watching.iter().any(|w| w.channel == channel);
+        // BiggerStreamPreview: a wider card, its picture still 16:9.
+        let width = self.rencord.enabled(rencord::plugins::bigger_stream_preview::ID).map_or(256.0, |e| rencord::plugins::bigger_stream_preview::card_width(&e.settings));
         let mut watch = false;
         let mut beside = false;
         let area = egui::Area::new(egui::Id::new("stream_card")).order(Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
@@ -1292,7 +1325,7 @@ impl RustCord {
                 .shadow(egui::epaint::Shadow { offset: vec2(0.0, 8.0), blur: 24.0, spread: 0.0, color: Color32::from_black_alpha(140) })
                 .inner_margin(Margin::same(12.0))
                 .show(ui, |ui| {
-                    ui.set_width(256.0);
+                    ui.set_width(width);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Streaming Now").font(FontId::new(13.0, egui::FontFamily::Name(crate::style::BOLD.into()))).color(t.header_secondary));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1302,7 +1335,7 @@ impl RustCord {
                     });
                     ui.add_space(8.0);
                     // The picture watches the stream too, like Discord's (#71).
-                    let (pic, pic_resp) = ui.allocate_exact_size(vec2(256.0, 144.0), if watching { Sense::hover() } else { Sense::click() });
+                    let (pic, pic_resp) = ui.allocate_exact_size(vec2(width, width * 9.0 / 16.0), if watching { Sense::hover() } else { Sense::click() });
                     watch |= pic_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                     ui.painter().rect_filled(pic, 8.0, Color32::BLACK);
                     match &preview {
@@ -1348,7 +1381,7 @@ impl RustCord {
                             egui::Button::new(RichText::new(format!("{SCREEN}  {label}")).font(icon_font(14.0)).color(Color32::WHITE))
                                 .fill(if watching { overlay(0.12) } else { t.accent })
                                 .rounding(8.0)
-                                .min_size(vec2(if offer_beside { 256.0 - 36.0 - 8.0 } else { 256.0 }, 36.0)),
+                                .min_size(vec2(if offer_beside { width - 36.0 - 8.0 } else { width }, 36.0)),
                         );
                         watch |= b.clicked();
                         if offer_beside {

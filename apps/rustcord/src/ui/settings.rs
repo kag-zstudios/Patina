@@ -93,6 +93,19 @@ fn setting_widget(ui: &mut Ui, t: &Theme, salt: usize, def: &SettingDef, current
                 out = Some(SettingValue::Text(s));
             }
         }
+        SettingKind::Secret { placeholder } => {
+            // (Kept in the OS credential store; drawn as dots.)
+            ui.label(RichText::new(def.label).color(t.header_primary));
+            let mut s = value_text(&current);
+            if ui.add(TextEdit::singleline(&mut s).password(true).hint_text(*placeholder).desired_width(f32::INFINITY)).changed() {
+                out = Some(SettingValue::Text(s));
+            }
+        }
+        SettingKind::Link { url } => {
+            if ui.button(def.label).on_hover_text(*url).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(*url));
+            }
+        }
         SettingKind::Number { min, max, .. } => {
             let mut n = match current {
                 SettingValue::Number(n) => n,
@@ -688,6 +701,8 @@ const NAV: &[(&str, &[Page])] = &[
             page(SettingsTab::Themes, "Themes", "appearance", &[]),
             page(SettingsTab::ProcessViewer, "Process Viewer", "developer", &[]),
             page(SettingsTab::Experimental, "Experimental", "experimental", &[]),
+            // (Listed while Rencord's Experiments is on.)
+            page(SettingsTab::Experiments, "Experiments", "experimental", &[]),
             page(SettingsTab::About, "About", icon::HELP, &[]),
         ],
     ),
@@ -954,6 +969,7 @@ impl RustCord {
             let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(nav).layout(Layout::top_down(Align::Min)));
             let mut logout = false;
             let games_on = self.prefs.experiments.game_detection;
+            let experiments_on = self.rencord.enabled(rencord::plugins::experiments::ID).is_some();
             ScrollArea::vertical().id_salt("settings_side").auto_shrink([false, false]).show(&mut sui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.add_space(8.0);
@@ -961,6 +977,7 @@ impl RustCord {
                 for (group, pages) in NAV {
                     let hit = |p: &Page| {
                         (p.tab != SettingsTab::RegisteredGames || games_on)
+                            && (p.tab != SettingsTab::Experiments || experiments_on)
                             && (q.is_empty() || crate::i18n::tr(p.label).to_lowercase().contains(&q) || p.subs.iter().any(|s| crate::i18n::tr(s).to_lowercase().contains(&q)))
                     };
                     if !pages.iter().any(hit) {
@@ -1102,6 +1119,7 @@ impl RustCord {
                             SettingsTab::Developer => self.developer_tab(ui, &t),
                             SettingsTab::ProcessViewer => self.process_viewer_tab(ui, &t),
                             SettingsTab::Experimental => self.experimental_tab(ui, &t),
+                            SettingsTab::Experiments => self.experiments_tab(ui, &t),
                             SettingsTab::Plugins => self.plugins_tab(ui, &t),
                             SettingsTab::Themes => self.themes_tab(ui, &t),
                             SettingsTab::About => self.about_tab(ui, &t),
@@ -1307,6 +1325,7 @@ impl RustCord {
             ui.data_mut(|d| d.insert_temp(shown_id, !shown));
         }
         if shown {
+            let exact = self.rencord.enabled(rencord::plugins::better_sessions::ID).is_some();
             for dev in sessions.iter().flatten() {
                 let info = &dev["client_info"];
                 let os = info["os"].as_str().unwrap_or(crate::i18n::tr("Unknown device"));
@@ -1322,6 +1341,11 @@ impl RustCord {
                             ui.label(RichText::new(&name).font(crate::style::medium(15.0)).color(t.header_primary));
                             if !place.is_empty() {
                                 ui.label(RichText::new(place).size(13.0).color(t.text_muted));
+                            }
+                            // BetterSessions.
+                            if let Some(at) = rencord::plugins::better_sessions::last_used(dev).filter(|_| exact) {
+                                let at = crate::dates::cached_iso(at, crate::dates::Shown::Format(crate::dates::Format::LongDateTime));
+                                ui.label(RichText::new(crate::i18n::trf("Last used {time}", &[("time", &at)])).size(13.0).color(t.text_muted));
                             }
                         });
                         if !hash.is_empty() {
@@ -3111,11 +3135,25 @@ impl RustCord {
             });
             ui.add_space(8.0);
         }
+        let changed = !toggles.is_empty() || !changes.is_empty();
+        let switched = !toggles.is_empty();
         for (i, on) in toggles {
             self.rencord.set_enabled(i, on);
         }
+        if switched {
+            super::sync_plugin_flags(&self.rencord);
+        }
         for (i, key, value) in changes {
-            self.rencord.set_setting(i, key, value);
+            match (&value, self.rencord.entries().get(i)) {
+                (SettingValue::Text(secret), Some(e)) if e.settings.is_secret(key) => {
+                    crate::plugin_net::store_secret(e.meta.id, key, secret);
+                    self.rencord.set_secret(i, key, secret.clone());
+                }
+                _ => self.rencord.set_setting(i, key, value),
+            }
+        }
+        if changed {
+            self.sync_rencord();
         }
     }
 

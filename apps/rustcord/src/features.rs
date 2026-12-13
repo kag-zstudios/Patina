@@ -15,6 +15,11 @@ pub struct PinConfirm {
     pub pin: bool,
     /// Discord's "Delete Message" question instead (same card).
     pub delete: bool,
+    /// Discord's "Remove All Reactions" question instead (same card).
+    pub reactions: bool,
+    /// One emoji's reactions, as Discord's "Remove Reactions" submenu asks
+    /// (same card).
+    pub emoji: Option<ReactionEmoji>,
 }
 
 const MAX_UPLOADS: usize = 10;
@@ -247,6 +252,8 @@ pub struct EmojiPicker {
     pub opened_frame: u64,
     /// (preview image, :name:, server) of the hovered emoji, for the footer.
     pub hovered: Option<(String, String, Option<Id>)>,
+    /// Reacting with a super reaction (Discord's toggle in the reaction picker).
+    pub burst: bool,
 }
 
 pub struct ForwardState {
@@ -306,6 +313,8 @@ pub enum FriendsTab {
     Pending,
     Blocked,
     AddFriend,
+    /// Rencord's ImplicitRelationships.
+    Implicit,
 }
 
 /// Your own profile card + account menu (status, custom status, copy ID).
@@ -926,10 +935,47 @@ impl RustCord {
         EmojiRules { here, nitro: self.has_nitro(), external }
     }
 
-    /// Whether the server emoji `id` can be used in `channel`. An emoji not
+    /// [`Self::emoji_rules`] for emoji going into a message: Rencord's
+    /// FakeNitro lets every server emoji be picked there (the ones you can't
+    /// use go out as links, see [`Self::fake_nitro_emojis`]).
+    pub fn chat_emoji_rules(&self, channel: Option<Id>) -> EmojiRules {
+        use rencord::plugins::fake_nitro;
+        let mut rules = self.emoji_rules(channel);
+        if self.rencord.enabled(fake_nitro::ID).is_some_and(|e| fake_nitro::emoji_bypass(&e.settings)) {
+            rules.nitro = true;
+            rules.external = true;
+        }
+        rules
+    }
+
+    /// Rencord's FakeNitro: `content` with the server emoji you can't really
+    /// use in `channel` as links to their pictures (None: nothing changed).
+    pub fn fake_nitro_emojis(&self, channel: Id, content: &str) -> Option<String> {
+        use rencord::plugins::fake_nitro;
+        let e = self.rencord.enabled(fake_nitro::ID).filter(|e| fake_nitro::emoji_bypass(&e.settings))?;
+        let rules = self.emoji_rules(Some(channel));
+        let unusable = |id: Id| {
+            let (gid, e) = self.store.guilds.iter().find_map(|(gid, g)| g.guild.emojis.iter().find(|e| e.id == Some(id)).map(|e| (*gid, e)))?;
+            (e.available == Some(false) || rules.access(gid, e.animated, e.managed) != EmojiAccess::Usable).then(|| (e.name.clone().unwrap_or_default(), e.animated))
+        };
+        let (text, any) = fake_nitro::replace_emojis(&e.settings, content, unusable);
+        any.then_some(text)
+    }
+
+    /// Rencord's FakeNitro sent links where Embed Links is missing: they show
+    /// as plain links (Vencord asks first; RustCord says so).
+    pub fn fake_nitro_embed_notice(&mut self, channel: Id) {
+        use rencord::plugins::fake_nitro;
+        let check = self.rencord.enabled(fake_nitro::ID).is_some_and(|e| fake_nitro::checks_embed_permission(&e.settings));
+        let embeds = self.store.channels.get(&channel).filter(|c| c.guild_id.is_some()).and_then(|c| self.store.channel_perms(c)).is_none_or(|p| p & fake_nitro::EMBED_LINKS != 0);
+        if check && !embeds {
+            self.toast(crate::i18n::tr("You can't embed links in this channel, so FakeNitro's emoji and stickers show as links only."), false);
+        }
+    }
+
+    /// Whether the server emoji `id` can be used under `rules`. An emoji not
     /// found in any server you're in can't be.
-    pub fn custom_emoji_access(&self, id: Id, channel: Option<Id>) -> EmojiAccess {
-        let rules = self.emoji_rules(channel);
+    fn emoji_access_with(&self, id: Id, rules: EmojiRules) -> EmojiAccess {
         self.store
             .guilds
             .iter()
@@ -938,12 +984,16 @@ impl RustCord {
     }
 
     pub fn open_emoji_picker(&mut self, target: PickerTarget, pos: Pos2) {
+        // (SuperReactionTweaks: the picker starts on Super Reaction.)
+        let burst = matches!(target, PickerTarget::React { .. })
+            && self.rencord.enabled(rencord::plugins::super_reaction_tweaks::ID).is_some_and(|e| e.settings.bool(rencord::plugins::super_reaction_tweaks::SUPER_REACT_BY_DEFAULT));
         self.emoji_picker = Some(EmojiPicker {
             target,
             pos,
             search: String::new(),
             opened_frame: self.frame(),
             hovered: None,
+            burst,
         });
     }
 
@@ -953,18 +1003,21 @@ impl RustCord {
         // (The pickers don't offer these; a Nitro-locked emoji would reach
         // Discord as plain ":name:" text.)
         if let PickedEmoji::Custom { id, .. } = &picked {
-            if self.custom_emoji_access(*id, picker.target.channel(self.compose.poll.as_ref())) != EmojiAccess::Usable {
+            let channel = picker.target.channel(self.compose.poll.as_ref());
+            let rules = if matches!(picker.target, PickerTarget::Insert { .. }) { self.chat_emoji_rules(channel) } else { self.emoji_rules(channel) };
+            if self.emoji_access_with(*id, rules) != EmojiAccess::Usable {
                 return;
             }
         }
+        let burst = picker.burst;
         match (&picker.target, &picked) {
             (PickerTarget::React { channel, msg }, PickedEmoji::Unicode(e)) => {
                 let (c, m) = (*channel, *msg);
-                self.add_reaction(c, m, ReactionEmoji::unicode(e));
+                self.add_reaction(c, m, ReactionEmoji::unicode(e), burst);
             }
             (PickerTarget::React { channel, msg }, PickedEmoji::Custom { id, name, animated }) => {
                 let (c, m) = (*channel, *msg);
-                self.add_reaction(c, m, ReactionEmoji { id: Some(*id), name: Some(name.clone()), animated: *animated });
+                self.add_reaction(c, m, ReactionEmoji { id: Some(*id), name: Some(name.clone()), animated: *animated }, burst);
             }
             (PickerTarget::StatusReact { user, status }, _) => {
                 let (user, status) = (*user, status.clone());
@@ -1045,7 +1098,8 @@ impl RustCord {
 
     /// Add your reaction (never removes; the picker and menu always add).
     /// Not in a server you only preview (they're hidden there, as in Discord).
-    pub fn add_reaction(&mut self, channel: Id, msg: Id, emoji: ReactionEmoji) {
+    /// (`burst`: a super reaction, with Nitro.)
+    pub fn add_reaction(&mut self, channel: Id, msg: Id, emoji: ReactionEmoji, burst: bool) {
         if self.join_first(channel, crate::ui::discover::JoinAsk::React) {
             return;
         }
@@ -1053,12 +1107,12 @@ impl RustCord {
         let already = self
             .store
             .message(channel, msg)
-            .is_some_and(|m| m.reactions.iter().any(|r| r.me && r.emoji.same(&emoji)));
-        if !already {
+            .is_some_and(|m| m.reactions.iter().any(|r| r.emoji.same(&emoji) && if burst { r.me_burst } else { r.me }));
+        if !already && (!burst || self.can_super_react()) {
             self.track_reaction(&emoji);
             // Shown at once; taken back if Discord refuses (ReactFailed).
-            self.store.my_reaction(channel, msg, emoji.clone(), true);
-            self.backend.send(Command::React { channel, msg, emoji, add: true });
+            self.my_reaction(channel, msg, emoji.clone(), true, burst);
+            self.backend.send(Command::React { channel, msg, emoji, add: true, burst });
         }
     }
 
@@ -1067,7 +1121,7 @@ impl RustCord {
     /// like Discord does when you send. A Nitro-locked emoji stays `:name:`
     /// text. Text inside `code` is left alone.
     pub fn expand_shortcodes(&self, text: &str, channel: Id) -> String {
-        let rules = self.emoji_rules(Some(channel));
+        let rules = self.chat_emoji_rules(Some(channel));
         let mut guilds = self.store.guild_order.clone();
         if let Some(g) = rules.here {
             guilds.retain(|x| *x != g);
@@ -1308,7 +1362,7 @@ impl RustCord {
         if self.ctx.input(|i| i.modifiers.shift) {
             self.set_pinned(message.channel_id, message.id, pin);
         } else {
-            self.pin_confirm = Some(PinConfirm { message, pin, delete: false });
+            self.pin_confirm = Some(PinConfirm { message, pin, delete: false, reactions: false, emoji: None });
         }
     }
 
@@ -1318,8 +1372,21 @@ impl RustCord {
         if self.ctx.input(|i| i.modifiers.shift) || message.meta.failed || message.meta.pending {
             self.delete_message(message.channel_id, message.id);
         } else {
-            self.pin_confirm = Some(PinConfirm { message, pin: false, delete: true });
+            self.pin_confirm = Some(PinConfirm { message, pin: false, delete: true, reactions: false, emoji: None });
         }
+    }
+
+    /// Discord's "Are you sure you want to remove all reactions from this
+    /// message?" question, on the same card as the pin and delete ones.
+    pub fn ask_remove_all_reactions(&mut self, message: discord::model::Message) {
+        self.pin_confirm = Some(PinConfirm { message, pin: false, delete: false, reactions: true, emoji: None });
+    }
+
+    /// Discord's "Are you sure you want to remove all of the reactions for
+    /// this emoji from this message?" question, from its "Remove Reactions"
+    /// submenu (same card as the others).
+    pub fn ask_remove_emoji_reactions(&mut self, message: discord::model::Message, emoji: ReactionEmoji) {
+        self.pin_confirm = Some(PinConfirm { message, pin: false, delete: false, reactions: false, emoji: Some(emoji) });
     }
 
     /// Pin / unpin now. Shown at once (undone by `Event::PinFailed`); no
@@ -1524,6 +1591,9 @@ impl RustCord {
             self.toast(crate::i18n::tr("Sending friend requests one at a time, so Discord doesn't flag your account."), false);
         }
         self.show_relationship(user, add);
+        if !add {
+            self.own_removals.insert(user);
+        }
         self.backend.send(Command::Relationship { user, add, location });
     }
 
@@ -1551,6 +1621,11 @@ impl RustCord {
         let Some(m) = self.store.message(channel, msg) else { return };
         let who = self.store.nick_in(None, Some(channel), m.author.id).unwrap_or_else(|| m.display_name().to_string());
         let text = crate::i18n::trf("{who} said {text}", &[("who", &who), ("text", &m.content)]);
+        self.speak_text(text);
+    }
+
+    /// Say `text` with the OS speech synthesizer.
+    pub fn speak_text(&mut self, text: String) {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1672,6 +1747,11 @@ impl RustCord {
         // (Closes the GIF picker too, letting its clips go.)
         self.close_expression();
         self.close_gif_picker();
+        if self.rencord.enabled(rencord::plugins::gif_paste::ID).is_some() {
+            rencord::plugins::gif_paste::insert(self.drafts.entry(channel).or_default(), &url);
+            self.compose.focus_composer = true;
+            return;
+        }
         self.send_message(channel, url);
     }
 

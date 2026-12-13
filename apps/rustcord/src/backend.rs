@@ -17,6 +17,26 @@ pub enum SpotifyRequest {
     Do(discord::spotify::Command),
 }
 
+/// An action on a forum post, from its context menu (a post is a thread
+/// channel). Answered as `Event::ForumPost`.
+#[derive(Clone, Debug)]
+pub enum ForumPostKind {
+    /// Close it (archived and locked, no new replies), or reopen it.
+    Closed(bool),
+    /// Unlock a post that is locked but still open.
+    Unlocked,
+    /// The forum tags the post carries.
+    Tags(Vec<Id>),
+    /// Delete the post.
+    Deleted,
+    /// Follow (`true`) or unfollow (`false`): your membership of it, which
+    /// carries its notifications.
+    Followed(bool),
+    /// Notification level (0 all messages, 1 @mentions, 2 nothing), and, when
+    /// the seconds are set, muted for that long.
+    Notifications(u8, Option<u32>),
+}
+
 pub enum Command {
     /// Start a session (at launch, on a switch of account, on Ctrl+R),
     /// replacing the one before. Its events carry `session`, so the app can
@@ -32,11 +52,16 @@ pub enum Command {
     /// Manage Accounts while not the active one).
     EndSession { token: String, done: Option<std::sync::mpsc::Sender<()>> },
     FetchMessages { channel: Id, before: Option<Id> },
+    /// Rencord's JumpToTop: the page just after `after` (0: the channel's first).
+    FetchMessagesAfter { channel: Id, after: Id },
     Send(OutgoingMessage),
     Edit { channel: Id, id: Id, content: String },
+    /// Rencord's AddAttachments: an edit that keeps these attachments and
+    /// uploads new files with it.
+    EditWithFiles { channel: Id, id: Id, content: String, keep: Vec<Id>, uploads: Vec<discord::model::Upload> },
     Delete { channel: Id, id: Id },
     Typing(Id),
-    React { channel: Id, msg: Id, emoji: ReactionEmoji, add: bool },
+    React { channel: Id, msg: Id, emoji: ReactionEmoji, add: bool, burst: bool },
     Pin { channel: Id, msg: Id, pinned: bool },
     FetchProfile { user: Id, guild: Option<Id> },
     OpenDm(Id),
@@ -49,6 +74,8 @@ pub enum Command {
     /// The account's status settings changed elsewhere (another device): your
     /// presence follows, as Discord web's does.
     PresenceSettings(crate::presence::Settings),
+    /// What Rencord plugins change in presence (CustomIdle, IgnoreActivities).
+    PresencePlugins(crate::presence::Plugins),
     /// Mark read up to `msg`.
     Ack { channel: Id, msg: Id },
     /// Mark unread from `msg`.
@@ -82,8 +109,12 @@ pub enum Command {
     /// captcha when Discord asked for one). Answered as `Event::AddServer`.
     AddServer { request: crate::features::AddServerRequest, captcha: Option<discord::model::CaptchaAnswer> },
     /// An invite to a channel: expiry in seconds (0 = never), uses (0 = no
-    /// limit), and "Invite a Guest" (temporary membership).
-    CreateInvite { channel: Id, max_age: u32, max_uses: u32, temporary: bool },
+    /// limit), and "Invite a Guest" (temporary membership). With a solved
+    /// captcha when Discord asked for one. Answered as `Event::Invite`.
+    CreateInvite { channel: Id, max_age: u32, max_uses: u32, temporary: bool, captcha: Option<discord::model::CaptchaAnswer> },
+    /// An action on a forum post (its context menu). Answered as
+    /// `Event::ForumPost`.
+    ForumPost { post: Id, kind: ForumPostKind },
     /// The invite modal's per-friend "Invite": the link sent as a message to
     /// their DM (opened first when there isn't one yet), like Discord does.
     SendInvite { user: Id, dm: Option<Id>, content: String, nonce: String },
@@ -196,6 +227,13 @@ pub enum Command {
     Registry { me: Id, share: bool, invisible: bool },
     /// Ask the registry whether these users are on RustCord (profiles being drawn).
     RegistryLookup(Vec<Id>),
+    /// A Rencord plugin's request to its own service (`crate::plugin_net`):
+    /// never Discord, never with Discord's token. Answered as
+    /// `Event::PluginHttp` under the same tag.
+    PluginHttp { tag: String, req: crate::plugin_net::Request },
+    /// Rencord's XSOverlay: show this notification in XSOverlay (on this
+    /// PC), with the avatar at `avatar` (Discord's CDN) as its icon.
+    XsOverlay { transport: rencord::plugins::xs_overlay::Transport, notification: serde_json::Value, avatar: Option<String> },
     /// Op 8 by name: members whose username / nickname starts with `query`.
     SearchMembers { guild: Id, query: String },
     /// Go Live, op 18: ask to stream in this call.
@@ -218,6 +256,8 @@ pub enum Event {
     /// with the gateway's `AuthFailed` (see `Http::login_refused`).
     LoginRefused,
     Messages { channel: Id, before: Option<Id>, result: Result<Vec<Message>, String> },
+    /// The page asked for with [`Command::FetchMessagesAfter`].
+    MessagesAfter { channel: Id, after: Id, result: Result<Vec<Message>, String> },
     SendFailed { channel: Id, nonce: String, error: String },
     /// Discord wants a captcha solved before it takes this friend request.
     FriendCaptcha { user: Id, challenge: crate::captcha_view::Challenge, stranger: bool },
@@ -260,7 +300,7 @@ pub enum Event {
     PinFailed { channel: Id, msg: Id, pinned: bool, error: String },
     /// Discord refused a reaction RustCord already shows (`add`: what was
     /// asked for): it goes back to what it was.
-    ReactFailed { channel: Id, msg: Id, emoji: ReactionEmoji, add: bool, error: String },
+    ReactFailed { channel: Id, msg: Id, emoji: ReactionEmoji, add: bool, burst: bool, error: String },
     /// Discord's answer to an edit or delete RustCord already shows: on an
     /// error the message goes back to what it was.
     MessageChanged { channel: Id, msg: Id, deleted: bool, error: Option<String> },
@@ -268,9 +308,11 @@ pub enum Event {
     Mentions(Result<Vec<Message>, String>),
     GuildProfile { guild: Id, result: Result<discord::model::GuildProfile, String> },
     /// An invite link was made (for this channel).
-    Invite { channel: Id, result: Result<String, String> },
+    Invite { channel: Id, result: Result<String, String>, captcha: Option<crate::captcha_view::Challenge>, max_age: u32, max_uses: u32, temporary: bool },
     /// The invite modal's "Invite" to someone went out (or didn't).
     InviteSent { user: Id, result: Result<(), String> },
+    /// An action on a forum post worked, or didn't (`kind`: what was done).
+    ForumPost { post: Id, kind: ForumPostKind, result: Result<String, String> },
     /// Ignoring someone (or stopping) worked, or didn't.
     Ignored { user: Id, on: bool, result: Result<(), String> },
     /// Something worked: tell the user.
@@ -306,6 +348,8 @@ pub enum Event {
     Rpc(crate::rpc::RpcEvent),
     /// Whether some users are on RustCord, as of now (the RustCord badge).
     Registry(crate::registry::Answer),
+    /// A plugin service's answer to `Command::PluginHttp`: (status, body).
+    PluginHttp { tag: String, result: Result<(u16, String), String> },
     /// Your custom status ran out: it's to be cleared from the account's
     /// settings, as Discord web does then.
     CustomStatusExpired,
@@ -707,36 +751,37 @@ fn client_build_file() -> Option<std::path::PathBuf> {
 const BUILD_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
 
 /// Bring the identity RustCord presents up to date before the first request
-/// (see `discord::fingerprint`): the Chrome version of this PC's WebView2,
+/// (see `discord::client_profile`): the version of this PC's WebView2,
 /// and the web client build number last looked up. A lookup older than
 /// [`BUILD_CHECK_EVERY`] is redone in the background, for the next start:
 /// the identity never changes mid-session.
 fn load_client_identity() {
     #[cfg(windows)]
     match wry::webview_version() {
-        Ok(v) => discord::fingerprint::set_chrome_version(&v),
-        Err(e) => log::info!("identity: no WebView2 version ({e}); using the built-in Chrome version"),
+        Ok(v) => discord::client_profile::set_chrome_version(&v),
+        Err(e) => log::info!("client: no WebView2 version ({e}); using the built-in version"),
     }
-    voice::set_user_agent(discord::fingerprint::user_agent());
+    voice::set_user_agent(discord::client_profile::user_agent());
     crate::browser_locale::load();
 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let saved = client_build_file().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
     let (build, checked) = saved.map_or((0, 0), |v| (v["build"].as_u64().unwrap_or(0), v["checked"].as_u64().unwrap_or(0)));
-    discord::fingerprint::set_client_build_number(build);
-    log::info!("identity: {} {}, web build {}", discord::fingerprint::browser(), discord::fingerprint::browser_version(), discord::fingerprint::client_build_number());
+    discord::client_profile::set_client_build_number(build);
+    log::info!("client: {} {}, web build {}", discord::client_profile::browser(), discord::client_profile::browser_version(), discord::client_profile::client_build_number());
+    log::info!("client: uuid {}", discord::client_profile::client_uuid());
     if now.saturating_sub(checked) < BUILD_CHECK_EVERY.as_secs() {
         return;
     }
     tokio::spawn(async move {
-        match discord::fingerprint::fetch_client_build_number().await {
+        match discord::client_profile::fetch_client_build_number().await {
             Ok(latest) => {
-                log::info!("identity: the web client is on build {latest} (used from the next start)");
+                log::info!("client: the web client is on build {latest} (used from the next start)");
                 if let Some(f) = client_build_file() {
                     let _ = std::fs::write(f, serde_json::json!({ "build": latest, "checked": now }).to_string());
                 }
             }
-            Err(e) => log::info!("identity: couldn't look up the web client's build ({e:#}); keeping {}", discord::fingerprint::client_build_number()),
+            Err(e) => log::info!("client: couldn't look up the web client's build ({e:#}); keeping {}", discord::client_profile::client_build_number()),
         }
     });
 }
@@ -926,6 +971,11 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     p.set_settings(s);
                 }
             }
+            Command::PresencePlugins(plugins) => {
+                if let Ok(mut p) = presence.lock() {
+                    p.set_plugins(plugins);
+                }
+            }
             Command::Ack { channel, msg } => {
                 let (http, tok) = (http.clone(), ack_token.clone());
                 tokio::spawn(async move {
@@ -1005,11 +1055,50 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::AddServer { request, result, captcha });
                 });
             }
-            Command::CreateInvite { channel, max_age, max_uses, temporary } => {
+            Command::CreateInvite { channel, max_age, max_uses, temporary, captcha } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    let result = http.create_invite(channel, max_age, max_uses, temporary).await.map_err(|e| format!("{e:#}"));
-                    em.emit(Event::Invite { channel, result });
+                    let result = http.create_invite(channel, max_age, max_uses, temporary, captcha.as_ref()).await.map_err(|e| format!("{e:#}"));
+                    let challenge = result.as_ref().err().and_then(|e| crate::captcha_view::Challenge::from_error(e));
+                    if let (Err(e), None) = (&result, &challenge) {
+                        log::warn!("http: couldn't create an invite for channel {channel}: {e}");
+                    }
+                    // Discord's own words, without "Discord returned 400:".
+                    let result = result.map_err(|e| e.split_once(": ").filter(|(head, _)| head.starts_with("Discord returned")).map_or(e.clone(), |(_, why)| why.to_string()));
+                    em.emit(Event::Invite { channel, result, captcha: challenge, max_age, max_uses, temporary });
+                });
+            }
+            Command::ForumPost { post, kind } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = match &kind {
+                        ForumPostKind::Closed(closed) => http
+                            .set_thread_closed(post, *closed)
+                            .await
+                            .map(|()| if *closed { "Post closed." } else { "Post reopened." }),
+                        ForumPostKind::Unlocked => http.unlock_thread(post).await.map(|()| "Post unlocked."),
+                        ForumPostKind::Tags(tags) => http.set_thread_tags(post, tags).await.map(|()| "Tags updated."),
+                        ForumPostKind::Deleted => http.delete_thread(post).await.map(|()| "Post deleted."),
+                        ForumPostKind::Followed(on) => http
+                            .set_thread_follow(post, *on)
+                            .await
+                            .map(|()| if *on { "Following this post." } else { "No longer following this post." }),
+                        ForumPostKind::Notifications(level, mute) => http
+                            .set_thread_notifications(post, *level, *mute)
+                            .await
+                            .map(|()| "Notification settings saved."),
+                    };
+                    // Discord's own words, without "Discord returned 400:".
+                    let result = result
+                        .map_err(|e| {
+                            let e = format!("{e:#}");
+                            e.split_once(": ").filter(|(head, _)| head.starts_with("Discord returned")).map_or(e.clone(), |(_, why)| why.to_string())
+                        })
+                        .map(String::from);
+                    if let Err(e) = &result {
+                        log::warn!("http: the forum post action failed: {e}");
+                    }
+                    em.emit(Event::ForumPost { post, kind, result });
                 });
             }
             Command::SendInvite { user, dm, content, nonce } => {
@@ -1188,7 +1277,11 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         // for a few dozen applications at most (any program on the
                         // PC can connect, each with an ID of its choosing).
                         let (known, full) = names.lock().map(|n| (n.get(client_id).cloned(), n.len() >= MAX_RPC_APPS)).unwrap_or((None, true));
-                        let name = match known {
+                        // CustomRPC names its activity itself, and so does MusicRichPresence
+                        // (as Vencord's does).
+                        let custom = activity[rencord::plugins::custom_rpc::NAME_KEY].as_str().map(String::from);
+                        let own = activity["rencord_name"].as_str().filter(|_| client_id == rencord::plugins::music_rich_presence::APP_ID).map(String::from);
+                        let name = match custom.clone().or(own).or(known) {
                             Some(n) => n,
                             None if full => "a game".to_string(),
                             None => {
@@ -1249,7 +1342,15 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                             };
                             map.extend(ids);
                         }
-                        out.push(crate::rpc::to_gateway(client_id, &name, activity, &map));
+                        let mut a = crate::rpc::to_gateway(client_id, &name, activity, &map);
+                        // CustomRPC may also be Streaming, with its stream's link.
+                        if custom.is_some() && activity["type"].as_u64() == Some(1) {
+                            a["type"] = serde_json::json!(1);
+                            if let Some(url) = activity["url"].as_str() {
+                                a["url"] = serde_json::json!(url);
+                            }
+                        }
+                        out.push(a);
                     }
                     if gen_now.load(std::sync::atomic::Ordering::SeqCst) != gen {
                         return;
@@ -1491,6 +1592,16 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     registry = Some(tokio::spawn(crate::registry::run(em.clone(), me, share)));
                 }
             }
+            Command::PluginHttp { tag, req } => {
+                let em = em.clone();
+                tokio::spawn(async move {
+                    let result = crate::plugin_net::send(req).await;
+                    em.emit(Event::PluginHttp { tag, result });
+                });
+            }
+            Command::XsOverlay { transport, notification, avatar } => {
+                tokio::spawn(crate::plugin_net::xsoverlay_send(transport, notification, avatar));
+            }
             Command::RegistryLookup(users) => {
                 tokio::spawn(crate::registry::ask(em.clone(), users));
             }
@@ -1722,6 +1833,13 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::Messages { channel, before, result });
                 });
             }
+            Command::FetchMessagesAfter { channel, after } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = http.messages_after(channel, after, 50).await.map_err(|e| format!("{e:#}"));
+                    em.emit(Event::MessagesAfter { channel, after, result });
+                });
+            }
             Command::Send(msg) if !msg.uploads.is_empty() => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move { send_message(&http, msg, &em).await });
@@ -1733,6 +1851,14 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
                     let error = http.edit_message(channel, id, &content).await.err().map(|e| format!("{e:#}"));
+                    em.emit(Event::MessageChanged { channel, msg: id, deleted: false, error });
+                });
+            }
+            Command::EditWithFiles { channel, id, content, keep, uploads } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let attachments = move |stored| rencord::plugins::add_attachments::attachments(&keep, stored);
+                    let error = http.edit_message_with_files(channel, id, &content, attachments, &uploads).await.err().map(|e| format!("{e:#}"));
                     em.emit(Event::MessageChanged { channel, msg: id, deleted: false, error });
                 });
             }
@@ -1749,11 +1875,11 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     let _ = http.trigger_typing(channel).await;
                 });
             }
-            Command::React { channel, msg, emoji, add } => {
+            Command::React { channel, msg, emoji, add, burst } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = http.react(channel, msg, &emoji, add).await {
-                        em.emit(Event::ReactFailed { channel, msg, emoji, add, error: format!("{e:#}") });
+                    if let Err(e) = http.react(channel, msg, &emoji, add, burst).await {
+                        em.emit(Event::ReactFailed { channel, msg, emoji, add, burst, error: format!("{e:#}") });
                     }
                 });
             }

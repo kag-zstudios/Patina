@@ -107,6 +107,8 @@ pub const TAB_SERVERS: u8 = 2;
 pub const TAB_BOARD: u8 = 3;
 /// A bot's profile: its bio, roles and dates.
 pub const TAB_BIO: u8 = 4;
+/// Rencord's MutualGroupDMs: the group DMs you share.
+pub const TAB_GROUPS: u8 = 5;
 /// Not chosen yet: the profile's first tab, as Discord opens it (the Board
 /// when they have one, else Activity).
 pub const TAB_FIRST: u8 = u8::MAX;
@@ -294,8 +296,8 @@ fn badge_tooltip(ui: &mut Ui, t: &crate::style::Theme, b: &discord::model::Profi
 /// 8 px corners, a 1 px `edge` and no fill; a 12 px colour dot, the name in
 /// 12 px, then the role's icon. Allocated as one measured widget so wrapping
 /// rows break cleanly. A `removable` one ends in a 24 px × button instead of
-/// its 8 px of padding; returns whether that was clicked.
-fn role_chip(ui: &mut Ui, t: &crate::style::Theme, r: &discord::model::Role, removable: bool, salt: Id, edge: Color32) -> bool {
+/// its 8 px of padding; says whether that was clicked, and where the pill is.
+pub(super) fn role_chip(ui: &mut Ui, t: &crate::style::Theme, r: &discord::model::Role, removable: bool, salt: Id, edge: Color32) -> RoleChip {
     let galley = ui.painter().layout_no_wrap(r.name.clone(), FontId::proportional(12.0), t.text_normal);
     let role_icon = r.icon_url().or_else(|| r.unicode_emoji.as_deref().map(crate::emoji::twemoji_url));
     let width = 7.0 + 12.0 + 4.0 + galley.size().x + if role_icon.is_some() { 16.0 } else { 0.0 } + if removable { 24.0 } else { 9.0 };
@@ -312,13 +314,80 @@ fn role_chip(ui: &mut Ui, t: &crate::style::Theme, r: &discord::model::Role, rem
         egui::Image::new(u).paint_at(ui, Rect::from_center_size(pos2(x + galley.size().x + 10.0, rect.center().y), vec2(12.0, 12.0)));
     }
     if !removable {
-        return false;
+        return RoleChip { removed: false, rect };
     }
     // The ×: a 12 px icon in the pill's last 24 px, subtle until pointed at.
     let slot = Rect::from_min_max(pos2(rect.right() - 24.0, rect.top()), rect.max);
     let b = ui.interact(slot, egui::Id::new(("role_x", salt.0, r.id.0)), Sense::click());
     p.text(slot.center(), Align2::CENTER_CENTER, icon::CLOSE, icon_font(8.0), if b.hovered() { t.header_primary } else { subtle(t) });
-    b.on_hover_text(crate::i18n::tr("Remove role")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    let removed = b.on_hover_text(crate::i18n::tr("Remove role")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    RoleChip { removed, rect }
+}
+
+/// Rencord's BetterRoleContext menu on a profile's role.
+#[derive(Clone, Copy)]
+enum RoleCtx {
+    Colour,
+    Edit,
+    Icon,
+}
+
+impl RustCord {
+    /// Rencord's BetterRoleContext: the menu a right-clicked role opened
+    /// (stored under `id` as (role, where, frame opened)).
+    fn role_context_menu(&self, ctx: &egui::Context, id: egui::Id, guild: Id, roles: &[discord::model::Role], format: &str, out: &mut CardOut) {
+        use super::guild_menu::{draw_menu, item};
+        use rencord::plugins::better_role_context as brc;
+        let Some((role_id, at, opened)) = ctx.data(|d| d.get_temp::<(Id, egui::Pos2, u64)>(id)) else { return };
+        let Some(role) = roles.iter().find(|r| r.id == role_id) else {
+            ctx.data_mut(|d| d.remove::<(Id, egui::Pos2, u64)>(id));
+            return;
+        };
+        let mut rows = Vec::new();
+        if role.color != 0 {
+            rows.push(item(None, crate::i18n::tr("Copy colour"), RoleCtx::Colour));
+        }
+        if self.server_settings_has(guild, "ROLES") {
+            rows.push(item(Some(icon::EDIT), crate::i18n::tr("Edit Role"), RoleCtx::Edit));
+        }
+        if role.icon.is_some() {
+            rows.push(item(None, crate::i18n::tr("View Role Icon"), RoleCtx::Icon));
+        }
+        if rows.is_empty() {
+            ctx.data_mut(|d| d.remove::<(Id, egui::Pos2, u64)>(id));
+            return;
+        }
+        let (mut picked, mut rects) = (None, Vec::new());
+        draw_menu(ctx, &self.theme, id.with("menu"), at, &rows, 0, &mut picked, &mut rects);
+        let outside = ctx.cumulative_pass_nr() > opened + 1
+            && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rects.iter().any(|r| r.contains(p))));
+        if picked.is_some() || outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ctx.data_mut(|d| d.remove::<(Id, egui::Pos2, u64)>(id));
+        }
+        match picked {
+            Some(RoleCtx::Colour) => ctx.copy_text(rencord::plugins::better_role_dot::color_hex(role.color)),
+            Some(RoleCtx::Edit) => out.edit_role = Some((guild, role.id)),
+            Some(RoleCtx::Icon) => {
+                if let Some(url) = role.icon.as_deref().map(|h| brc::icon_url(role.id.0, h, format)) {
+                    out.view = Some(crate::features::MediaView { image: url.clone(), video: None, link: url, size: None });
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// What [`role_chip`] drew.
+pub(super) struct RoleChip {
+    pub removed: bool,
+    pub rect: Rect,
+}
+
+impl RoleChip {
+    /// The pill's colour dot.
+    pub fn dot(&self) -> Rect {
+        Rect::from_center_size(pos2(self.rect.left() + 13.0, self.rect.center().y), vec2(12.0, 12.0))
+    }
 }
 
 /// The badge chip's "+N": Discord's 20 px slot with the count centred in it.
@@ -343,6 +412,10 @@ struct CardOut {
     tag: Option<(Id, egui::Pos2)>,
     /// Role to give (true) or take away: (server, role, add).
     role_change: Option<(Id, Id, bool)>,
+    /// Rencord's PermissionsViewer: their permissions in this server.
+    permissions: Option<Id>,
+    /// Rencord's BetterRoleContext: open this role in Server Settings.
+    edit_role: Option<(Id, Id)>,
     /// One of your badges clicked: (all badges, which).
     badges: Option<(Vec<discord::model::ProfileBadge>, usize)>,
     /// Avatar clicked in a small card: open the full profile.
@@ -665,7 +738,20 @@ impl RustCord {
 
     /// The profile theme's two colours (0xRRGGBB), when themes are shown.
     fn theme_colors(&self, user: Id, guild: Option<Id>) -> Option<(u32, u32)> {
-        self.profile_for(user, guild)?.theme_colors().filter(|_| super::PROFILE_THEMES.load(std::sync::atomic::Ordering::Relaxed))
+        self.shown_theme(self.profile_for(user, guild)?)
+    }
+
+    /// A profile's theme colours, when themes are shown: its Nitro ones, or
+    /// with Rencord's FakeProfileThemes also those hidden in its bio.
+    pub(super) fn shown_theme(&self, p: &discord::model::UserProfile) -> Option<(u32, u32)> {
+        use rencord::plugins::fake_profile_themes as fake;
+        if !super::PROFILE_THEMES.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        match self.rencord.enabled(fake::ID) {
+            Some(e) => fake::pick(&e.settings, p.theme_colors(), p.bio()),
+            None => p.theme_colors(),
+        }
     }
 
     fn card_theme(&self, user: Id, guild: Option<Id>) -> Option<(Color32, Color32, Color32)> {
@@ -1213,17 +1299,26 @@ impl RustCord {
         let banner_color = profile
             .and_then(|p| p.accent_color())
             .map(rgb)
-            .or_else(|| profile.and_then(|p| p.theme_colors().filter(|_| super::PROFILE_THEMES.load(std::sync::atomic::Ordering::Relaxed))).map(|(a, _)| rgb(a)))
+            .or_else(|| profile.and_then(|p| self.shown_theme(p)).map(|(a, _)| rgb(a)))
             // Discord: the avatar's dominant colour (its 128 px WebP), dark
             // grey (primary-800) until that's known.
             .or_else(|| avatar_palette(ui.ctx(), &user))
             .unwrap_or(Color32::from_rgb(0x1e, 0x1f, 0x22));
         ui.painter().rect_filled(banner, top, banner_color);
-        // (Not clickable: Discord's banners open nothing, on any card.)
+        // (Not clickable: Discord's banners open nothing, on any card,
+        // unless ViewIcons is on.)
         let banner_url = match &edit {
             Some(e) => e.banner.map(str::to_string),
-            None => profile.and_then(|p| p.banner_url()),
+            // (Rencord's USRBG: theirs from USRBG's database.)
+            None => self.profile_banner(user.id, profile.and_then(|p| p.banner_url())),
         };
+        if let (Some(url), None, Some(p)) = (&banner_url, &edit, self.rencord.enabled(rencord::plugins::view_icons::ID)) {
+            let resp = ui.interact(banner, egui::Id::new(("banner_view", user.id.0, kind as u8)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                let big = rencord::plugins::view_icons::sized(url, rencord::plugins::view_icons::size(&p.settings));
+                out.view = Some(crate::features::MediaView { image: big.clone(), video: None, link: big, size: None });
+            }
+        }
         if let Some(url) = banner_url {
             super::paint_cover(ui, banner, &super::anim(&url), top);
         }
@@ -1778,6 +1873,8 @@ impl RustCord {
                     });
                 });
             } else if let Some(bio) = profile.and_then(|p| p.bio()) {
+                // (FakeProfileThemes' hidden colours would show as boxes.)
+                let bio = &*rencord::plugins::fake_profile_themes::visible(bio);
                 if expandable {
                     // Three lines, then "View Full Bio" (the full profile).
                     ui.add_space(match kind {
@@ -1966,7 +2063,8 @@ impl RustCord {
             let manage = guild.filter(|g| self.store.has_perm(*g, discord::model::permissions::MANAGE_ROLES));
             let top = guild.map(|g| self.store.my_top_role(g)).unwrap_or(0);
             let can_edit = |r: &discord::model::Role| manage.is_some() && !r.managed && (r.position as i64) < top;
-            if edit.is_none() && member.is_some() && (!guild_roles.is_empty() || manage.is_some()) {
+            let view_permissions = guild.filter(|_| self.rencord.enabled(rencord::plugins::permissions_viewer::ID).is_some());
+            if edit.is_none() && member.is_some() && (!guild_roles.is_empty() || manage.is_some() || view_permissions.is_some()) {
                 // Discord: a person's popout lists them without a heading;
                 // an app's and the full profile say "Roles".
                 if kind == CardKind::Full {
@@ -1982,17 +2080,36 @@ impl RustCord {
                 }
                 let open_id = egui::Id::new(("roles_open", user.id.0, guild.map(|g| g.0)));
                 let adding_id = egui::Id::new(("roles_adding", user.id.0, guild.map(|g| g.0)));
-                let show_all = !expandable || ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+                let show_all = !expandable || self.rencord.enabled(rencord::plugins::always_expand_roles::ID).is_some() || ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
                 let mut adding = ui.data(|d| d.get_temp::<bool>(adding_id).unwrap_or(false));
                 // The pills' 1 px edge: white 8 % on a profile theme.
                 let edge = if self.theme_colors(user.id, guild).is_some() { crate::style::rgba(255, 255, 255, 20) } else { t.border_subtle };
+                let copy_dots = self
+                    .rencord
+                    .enabled(rencord::plugins::better_role_dot::ID)
+                    .is_some_and(|e| e.settings.bool(rencord::plugins::better_role_dot::COPY_IN_PROFILE));
+                // Rencord's BetterRoleContext: a menu on right-clicking a role.
+                let role_menu = self.rencord.enabled(rencord::plugins::better_role_context::ID).map(|e| e.settings.text(rencord::plugins::better_role_context::ICON_FORMAT));
+                let role_menu_id = egui::Id::new(("role_ctx_menu", user.id.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                     let shown = if show_all { guild_roles.len() } else { 3 };
                     for r in guild_roles.iter().take(shown) {
-                        if role_chip(ui, t, r, can_edit(r), user.id, edge) {
+                        let chip = role_chip(ui, t, r, can_edit(r), user.id, edge);
+                        if chip.removed {
                             if let Some(g) = guild {
                                 out.role_change = Some((g, r.id, false));
+                            }
+                        }
+                        if role_menu.is_some() && ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(chip.rect) {
+                            let at = ui.input(|i| i.pointer.interact_pos()).unwrap_or(chip.rect.left_bottom());
+                            ui.data_mut(|d| d.insert_temp(role_menu_id, (r.id, at, ui.ctx().cumulative_pass_nr())));
+                        }
+                        // Rencord's BetterRoleDot: the dot copies the role's colour.
+                        if copy_dots && r.color != 0 {
+                            let dot = ui.interact(chip.dot(), egui::Id::new(("role_dot", user.id.0, r.id.0)), Sense::click());
+                            if dot.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                ui.ctx().copy_text(rencord::plugins::better_role_dot::color_hex(r.color));
                             }
                         }
                     }
@@ -2018,7 +2135,17 @@ impl RustCord {
                             ui.data_mut(|d| d.insert_temp(adding_id, adding));
                         }
                     }
+                    if let Some(g) = view_permissions {
+                        let (slot, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                        ui.painter().text(slot.center(), Align2::CENTER_CENTER, icon::SHIELD, icon_font(13.0), if resp.hovered() { t.header_primary } else { t.interactive_normal });
+                        if resp.on_hover_text(crate::i18n::tr("View Permissions")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            out.permissions = Some(g);
+                        }
+                    }
                 });
+                if let (Some(format), Some(g)) = (role_menu.as_deref(), guild) {
+                    self.role_context_menu(ui.ctx(), role_menu_id, g, &guild_roles, format, &mut out);
+                }
                 // Role picker: roles they don't have that you can give.
                 if adding {
                     let mut options: Vec<&discord::model::Role> =
@@ -2048,6 +2175,17 @@ impl RustCord {
                         });
                     });
                 }
+            }
+            if kind == CardKind::Popout && self.rencord.enabled(rencord::plugins::show_connections::ID).is_some() {
+                if let Some(p) = profile.filter(|p| !p.connected_accounts.is_empty()) {
+                    self.profile_connections(ui, t, &p.connected_accounts, false);
+                }
+            }
+            if matches!(kind, CardKind::Popout | CardKind::Panel | CardKind::Full) && !user.bot {
+                self.review_db_section(ui, t, &user);
+            }
+            if is_me && matches!(kind, CardKind::Popout | CardKind::Full) {
+                self.decor_picker(ui, t);
             }
 
             };
@@ -2273,7 +2411,8 @@ impl RustCord {
         let bg = self.popout_background(user.id, guild);
         // A menu of the card's that is open now takes this frame's clicks
         // and Escape (even the one that closes it).
-        let menu_open = self.profile_more.is_some() || self.remove_friend.is_some() || self.tag_popout.is_some() || ctx.memory(|m| m.any_popup_open());
+        let role_menu = ctx.data(|d| d.get_temp::<(Id, egui::Pos2, u64)>(egui::Id::new(("role_ctx_menu", user.id.0))).is_some());
+        let menu_open = self.profile_more.is_some() || self.remove_friend.is_some() || self.tag_popout.is_some() || role_menu || ctx.memory(|m| m.any_popup_open());
         let mut draft = self.profile.as_mut().map(|p| std::mem::take(&mut p.dm_draft)).unwrap_or_default();
         let mut actions = Vec::new();
         let mut out = CardOut::default();
@@ -2366,6 +2505,17 @@ impl RustCord {
         }
         if let Some((g, role, add)) = out.role_change.take() {
             self.backend.send(crate::backend::Command::MemberRole { guild: g, user: user.id, role, add });
+        }
+        if let Some((g, role)) = out.edit_role.take() {
+            self.profile = None;
+            self.open_role_settings(g, role);
+            return;
+        }
+        if let Some(g) = out.permissions.take() {
+            self.profile = None;
+            let channel = self.permissions_channel(g);
+            self.open_permissions(g, user.id, channel, false);
+            return;
         }
         if let Some(b) = out.badges.take() {
             self.profile = None;
@@ -2726,7 +2876,7 @@ impl RustCord {
     fn invite_from_profile(&mut self, user: Id, server: Id) {
         let Some(channel) = self.store.first_text_channel(Some(server)) else { return };
         self.profile_invites.push((channel, user));
-        self.backend.send(crate::backend::Command::CreateInvite { channel, max_age: 604_800, max_uses: 0, temporary: false });
+        self.backend.send(crate::backend::Command::CreateInvite { channel, max_age: 604_800, max_uses: 0, temporary: false, captcha: None });
     }
 
     /// The invite asked for by [`Self::invite_from_profile`] arrived (or didn't).
@@ -3247,6 +3397,7 @@ impl RustCord {
         let mut actions = Vec::new();
         let mut out = CardOut::default();
         let (mut message, mut open_guild, mut open_user) = (false, None, None);
+        let mut open_group: Option<Id> = None;
         let mut add_connection = false;
         let mut listen = false;
         let is_me = Some(user.id) == self.store.me_id();
@@ -3367,6 +3518,9 @@ impl RustCord {
             // Discord's tabs: Board (their game widgets) when they have any,
             // Activity, then the mutuals for other people.
             let has_board = profile.as_ref().is_some_and(|p| p.widgets.iter().any(|w| !w.data.games.is_empty()));
+            let groups: Option<Vec<Id>> = self.rencord.enabled(rencord::plugins::mutual_group_dms::ID).filter(|_| !is_me).map(|_| {
+                self.store.dm_list().into_iter().filter(|c| self.store.channels.get(c).is_some_and(|c| c.kind == channel_kind::GROUP_DM && c.recipients.iter().any(|r| r.id == user.id))).collect()
+            });
             let mut labels: Vec<(u8, String)> = Vec::new();
             if has_board {
                 labels.push((TAB_BOARD, crate::i18n::tr("Board").to_string()));
@@ -3375,6 +3529,9 @@ impl RustCord {
             if !is_me {
                 labels.push((TAB_FRIENDS, plural(friends_n as usize, "No Mutual Friends", "1 Mutual Friend", "{n} Mutual Friends")));
                 labels.push((TAB_SERVERS, plural(servers_n, "No Mutual Servers", "1 Mutual Server", "{n} Mutual Servers")));
+                if let Some(groups) = &groups {
+                    labels.push((TAB_GROUPS, rencord::plugins::mutual_group_dms::tab_label(groups.len())));
+                }
             }
             // Asked for the Board (or no tab yet) before the profile arrived:
             // keep that until RustCord knows what there is.
@@ -3470,6 +3627,28 @@ impl RustCord {
                             open_guild = Some(g);
                         }
                     }
+                    TAB_GROUPS => {
+                        // Rows like Mutual Friends': the group's picture, its
+                        // name and how many are in it.
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for c in groups.iter().flatten().filter_map(|c| self.store.channels.get(c)) {
+                            let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(row, 4.0, overlay(0.12));
+                            }
+                            let name = self.store.channel_name(c.id);
+                            let av = Rect::from_min_size(pos2(row.left() + 4.0, row.top() + 4.0), vec2(40.0, 40.0));
+                            paint_avatar(ui, av, Some(super::group_dm_icon(ui.ctx(), c, 80)), &name);
+                            let p = ui.painter_at(row);
+                            let x = av.right() + 10.0;
+                            p.text(pos2(x, row.center().y - 8.0), Align2::LEFT_CENTER, &name, crate::style::medium(16.0), ct.text_normal);
+                            let members = crate::i18n::trf("{n} Members", &[("n", &(c.recipients.len() + 1))]);
+                            p.text(pos2(x, row.center().y + 10.0), Align2::LEFT_CENTER, members, crate::style::medium(12.0), subtle(&ct));
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                open_group = Some(c.id);
+                            }
+                        }
+                    }
                     _ => {
                         let acts: Vec<discord::model::Activity> = self.store.activities_of(user.id).iter().filter(|a| a.kind != 4).cloned().collect();
                         let recent: Vec<serde_json::Value> = match self.api_results.get(&format!("outbox:{}", user.id)) {
@@ -3545,6 +3724,13 @@ impl RustCord {
             self.badges_view = Some(b);
         } else if let Some((g, role, add)) = out.role_change.take() {
             self.backend.send(crate::backend::Command::MemberRole { guild: g, user: user.id, role, add });
+        } else if let Some((g, role)) = out.edit_role.take() {
+            self.full_profile = None;
+            self.open_role_settings(g, role);
+        } else if let Some(g) = out.permissions.take() {
+            self.full_profile = None;
+            let channel = self.permissions_channel(g);
+            self.open_permissions(g, user.id, channel, false);
         } else if out.edit_status {
             self.full_profile = None;
             self.open_custom_status_dialog();
@@ -3558,6 +3744,10 @@ impl RustCord {
         } else if let Some(g) = open_guild {
             self.full_profile = None;
             self.select_guild(Some(g));
+        } else if let Some(c) = open_group {
+            self.full_profile = None;
+            self.current_guild = None;
+            self.select_channel(Some(c));
         } else if let Some(u) = open_user {
             self.open_full_profile(u, None);
         } else if close && self.viewer.is_none() && self.tag_popout.is_none() && self.profile_more.is_none() && self.remove_friend.is_none() && !ctx.data(|d| d.get_temp::<(u64, egui::Pos2, String, u64)>(egui::Id::new("recent_activity_menu")).is_some()) {
@@ -3845,6 +4035,9 @@ impl RustCord {
         let bg = self.card_background(user.id, guild);
         let inset = self.card_inset(user.id, guild);
         let (mut message, mut add_app, mut open_guild, mut view) = (false, false, None, None);
+        // Rencord's PermissionsViewer: the app's permissions in this server.
+        let view_permissions = guild.filter(|_| profile.as_ref().is_some_and(|p| p.guild_member.is_some()) && self.rencord.enabled(rencord::plugins::permissions_viewer::ID).is_some());
+        let mut permissions = None;
         let mut actions = Vec::new();
         egui::Area::new(egui::Id::new("full_profile")).order(Order::Foreground).fixed_pos(modal.min).show(ctx, |ui| {
             if ui.ctx().cumulative_pass_nr() <= opened + 1 {
@@ -3943,6 +4136,7 @@ impl RustCord {
                     return;
                 }
                 if let Some(bio) = profile.as_ref().and_then(|p| p.bio()) {
+                    let bio = &*rencord::plugins::fake_profile_themes::visible(bio);
                     let fake = Message { guild_id: guild, ..Default::default() };
                     self.render_markdown_sized(ui, &fake, bio, 14.0, t.text_normal, &mut actions);
                     ui.add_space(14.0);
@@ -3959,7 +4153,7 @@ impl RustCord {
                 let mut guild_roles: Vec<discord::model::Role> =
                     guild.and_then(|g| self.store.guilds.get(&g)).map(|g| g.guild.roles.iter().filter(|r| roles.contains(&r.id)).cloned().collect()).unwrap_or_default();
                 guild_roles.sort_by_key(|r| std::cmp::Reverse(r.position));
-                if !guild_roles.is_empty() {
+                if !guild_roles.is_empty() || view_permissions.is_some() {
                     ui.add_space(14.0);
                     ui.label(bold(crate::i18n::tr("Roles")).size(12.0).color(t.header_secondary));
                     ui.add_space(4.0);
@@ -3967,6 +4161,13 @@ impl RustCord {
                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                         for r in &guild_roles {
                             role_chip(ui, &t, r, false, u.id, t.border_subtle);
+                        }
+                        if let Some(g) = view_permissions {
+                            let (slot, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                            ui.painter().text(slot.center(), Align2::CENTER_CENTER, icon::SHIELD, icon_font(13.0), if resp.hovered() { t.header_primary } else { t.interactive_normal });
+                            if resp.on_hover_text(crate::i18n::tr("View Permissions")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                permissions = Some(g);
+                            }
                         }
                     });
                 }
@@ -3982,6 +4183,10 @@ impl RustCord {
         }
         if let Some(v) = view {
             self.viewer = Some(v);
+        } else if let Some(g) = permissions {
+            self.full_profile = None;
+            let channel = self.permissions_channel(g);
+            self.open_permissions(g, user.id, channel, false);
         } else if add_app {
             ctx.open_url(egui::OpenUrl::new_tab(format!("https://discord.com/oauth2/authorize?client_id={}", user.id)));
         } else if message {

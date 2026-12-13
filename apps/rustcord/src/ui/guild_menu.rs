@@ -60,6 +60,8 @@ pub enum GuildAct {
     MobilePush,
     HideMuted,
     ShowAllChannels,
+    /// Rencord's NewGuildSettings.
+    ApplyNewGuildSettings,
     /// Server Settings, on a page (Discord's section key) or its first.
     Settings(Option<&'static str>),
     Insights,
@@ -77,6 +79,13 @@ pub enum GuildAct {
     Move(GuildMove),
     Leave,
     CopyId,
+    /// Rencord's PermissionsViewer: your own permissions here.
+    ViewPermissions,
+    /// Rencord's ServerInfo.
+    ServerInfo,
+    /// Rencord's ViewIcons.
+    ViewIcon,
+    ViewBanner,
 }
 
 /// A dialog opened from a server menu.
@@ -87,6 +96,11 @@ pub enum GuildDialog {
     Security { guild: Id, invites: Option<bool>, dms: Option<bool>, hours: u32 },
     ReportRaid { guild: Id, picked: Vec<&'static str> },
     ActiveThreads { guild: Id },
+    /// Rencord's PermissionsViewer: `user`'s permissions, with `channel`'s
+    /// tab (showing while `on_channel`).
+    Permissions { guild: Id, user: Id, channel: Option<Id>, on_channel: bool },
+    /// Rencord's ServerInfo, on its server page (None) or a list of people.
+    ServerInfo { guild: Id, tab: Option<crate::store::Relation> },
 }
 
 /// Something a server folder's menu row does.
@@ -306,6 +320,23 @@ impl RustCord {
             rows.push(Row::Sub { glyph: None, label: "Server Settings".into(), sub: None, rows: sub });
         }
         rows.push(item(None, "Privacy Settings", GuildAct::Privacy));
+        if self.rencord.enabled(rencord::plugins::new_guild_settings::ID).is_some() {
+            rows.push(item(None, "Apply NewGuildSettings", GuildAct::ApplyNewGuildSettings));
+        }
+        if self.rencord.enabled(rencord::plugins::permissions_viewer::ID).is_some() {
+            rows.push(item(None, "View Permissions", GuildAct::ViewPermissions));
+        }
+        if self.rencord.enabled(rencord::plugins::server_info::ID).is_some() {
+            rows.push(item(None, "Server Info", GuildAct::ServerInfo));
+        }
+        if self.rencord.enabled(rencord::plugins::view_icons::ID).is_some() {
+            if gs.guild.icon.is_some() {
+                rows.push(item(None, "View Icon", GuildAct::ViewIcon));
+            }
+            if gs.guild.banner.is_some() {
+                rows.push(item(None, "View Banner", GuildAct::ViewBanner));
+            }
+        }
         rows.push(item(None, "Edit Per-server Profile", GuildAct::PerServerProfile));
         let can_channels = has(permissions::MANAGE_CHANNELS);
         let can_events = has(super::guild_pages::MANAGE_EVENTS | super::guild_pages::CREATE_EVENTS);
@@ -464,6 +495,23 @@ impl RustCord {
                 self.ctx.copy_text(g.to_string());
                 self.toast(crate::i18n::tr("Server ID copied."), false);
             }
+            GuildAct::ViewPermissions => {
+                if let Some(me) = self.store.me_id() {
+                    let channel = self.permissions_channel(g);
+                    self.open_permissions(g, me, channel, false);
+                }
+            }
+            GuildAct::ApplyNewGuildSettings => self.apply_new_guild_settings(g),
+            GuildAct::ServerInfo => self.guild_dialog = Some(GuildDialog::ServerInfo { guild: g, tab: None }),
+            GuildAct::ViewIcon | GuildAct::ViewBanner => {
+                let Some(gs) = self.store.guilds.get(&g) else { return };
+                let (kind, hash) = if act == GuildAct::ViewIcon { ("icons", &gs.guild.icon) } else { ("banners", &gs.guild.banner) };
+                let size = self.rencord.enabled(rencord::plugins::view_icons::ID).map_or(1024, |e| rencord::plugins::view_icons::size(&e.settings));
+                if let Some(hash) = hash {
+                    let url = rencord::plugins::view_icons::guild_picture(kind, g.0, hash, size);
+                    self.viewer = Some(crate::features::MediaView { image: url.clone(), video: None, link: url, size: None });
+                }
+            }
         }
     }
 
@@ -581,13 +629,24 @@ impl RustCord {
         self.save_guild_settings(g, patch);
     }
 
+    /// Rencord's NewGuildSettings: the chosen notification settings for a
+    /// server, in one request (nothing while the plugin is off).
+    pub fn apply_new_guild_settings(&mut self, g: Id) {
+        let Some(e) = self.rencord.enabled(rencord::plugins::new_guild_settings::ID) else { return };
+        let flags = self.store.guild_notify.get(&g).map_or(0, |n| n.flags);
+        let patch = rencord::plugins::new_guild_settings::patch(&e.settings, flags);
+        self.before_notify_change(g);
+        self.save_guild_settings(g, patch);
+    }
+
     /// The dialogs opened from the server menus (called every frame).
     pub fn guild_dialog_ui(&mut self, ctx: &egui::Context) {
         self.guild_menu_ui(ctx);
         self.folder_menu_ui(ctx);
         self.channel_menu_ui(ctx);
+        self.forum_post_menu_ui(ctx);
         self.folder_dialog_ui(ctx);
-        for tag in ["gm:move", "gm:ack", "gm:privacy", "gm:raid", "gm:incident"] {
+        for tag in ["gm:move", "gm:ack", "gm:privacy", "gm:raid", "gm:incident", "gm:pause_forever"] {
             match self.api_take(tag) {
                 Some(Err(e)) => self.toast(format!("{}: {e}", crate::i18n::tr(failure(tag))), true),
                 Some(Ok(v)) if tag == "gm:incident" => {
@@ -596,6 +655,7 @@ impl RustCord {
                     }
                 }
                 Some(Ok(_)) if tag == "gm:raid" => self.toast(crate::i18n::tr("Raid report submitted"), false),
+                Some(Ok(_)) if tag == "gm:pause_forever" => self.toast(crate::i18n::tr("Invites paused indefinitely"), false),
                 _ => {}
             }
         }
@@ -609,6 +669,8 @@ impl RustCord {
             GuildDialog::Security { guild, invites, dms, hours } => self.security_dialog(ctx, *guild, invites, dms, hours),
             GuildDialog::ReportRaid { guild, picked } => self.raid_dialog(ctx, *guild, picked),
             GuildDialog::ActiveThreads { guild } => self.threads_dialog(ctx, *guild),
+            GuildDialog::Permissions { guild, user, channel, on_channel } => self.permissions_dialog(ctx, *guild, *user, *channel, on_channel),
+            GuildDialog::ServerInfo { guild, tab } => self.server_info_dialog(ctx, *guild, tab),
         };
         if !close && self.guild_dialog.is_none() {
             self.guild_dialog = Some(d);
@@ -898,6 +960,11 @@ impl RustCord {
             invites.get_or_insert(inv_now);
             dms.get_or_insert(dm_now);
         }
+        // Rencord's PauseInvitesForever (setting the feature needs Manage Server).
+        let offer_forever = !invites_disabled
+            && self.rencord.enabled(rencord::plugins::pause_invites_forever::ID).is_some()
+            && self.store.has_perm(g, permissions::MANAGE_GUILD);
+        let mut forever = false;
         let mut save = false;
         let mut cancel = false;
         let out = dialog(ctx, &t, "Security Actions", None, 440.0, |ui| {
@@ -917,6 +984,10 @@ impl RustCord {
             if switch(ui, &t, "Pause Invites", Some("Temporarily stop new members from joining this server via invite or vanity links."), *inv) {
                 *inv = !*inv;
             }
+            if offer_forever {
+                let text = RichText::new(crate::i18n::tr("Pause Indefinitely.")).size(13.0).color(t.text_link);
+                forever = ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            }
             ui.add_space(10.0);
             if switch(
                 ui,
@@ -933,6 +1004,13 @@ impl RustCord {
                 cancel = secondary(ui, &t, "Cancel").clicked();
             });
         });
+        if forever {
+            let features = self.store.guilds.get(&g).and_then(|gs| gs.guild.features.clone()).unwrap_or_default();
+            if let Some(features) = rencord::plugins::pause_invites_forever::features_with_invites_disabled(&features) {
+                self.api("gm:pause_forever", Method::PATCH, format!("/guilds/{g}"), Some(json!({ "features": features })));
+            }
+            return true;
+        }
         if save {
             let (inv, dm) = (invites.unwrap_or(false), dms.unwrap_or(false));
             let on = inv || dm;
@@ -1068,7 +1146,9 @@ fn dialog_guild(d: &GuildDialog) -> Id {
         | GuildDialog::Privacy { guild }
         | GuildDialog::Security { guild, .. }
         | GuildDialog::ReportRaid { guild, .. }
-        | GuildDialog::ActiveThreads { guild } => *guild,
+        | GuildDialog::ActiveThreads { guild }
+        | GuildDialog::Permissions { guild, .. }
+        | GuildDialog::ServerInfo { guild, .. } => *guild,
     }
 }
 
@@ -1078,6 +1158,7 @@ fn failure(tag: &str) -> &'static str {
         "gm:ack" => "Couldn't mark the server as read",
         "gm:privacy" => "Couldn't save the privacy setting",
         "gm:raid" => "Couldn't report the raid",
+        "gm:pause_forever" => "Couldn't pause invites",
         _ => "Couldn't save the security actions",
     }
 }
@@ -1302,7 +1383,7 @@ fn paint_radio(ui: &Ui, t: &Theme, c: Pos2, on: bool) {
 /// A centred dialog over the dimmed app: title (and subtitle), a close
 /// button and the body. Returns true when closed by ×, Escape or a click on
 /// the dimmed app.
-fn dialog(ctx: &egui::Context, t: &Theme, title: &str, subtitle: Option<&str>, width: f32, body: impl FnOnce(&mut Ui)) -> bool {
+pub(super) fn dialog(ctx: &egui::Context, t: &Theme, title: &str, subtitle: Option<&str>, width: f32, body: impl FnOnce(&mut Ui)) -> bool {
     let screen = ctx.screen_rect();
     egui::Area::new(egui::Id::new("guild_dialog_dim")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         ui.allocate_exact_size(screen.size(), Sense::click());

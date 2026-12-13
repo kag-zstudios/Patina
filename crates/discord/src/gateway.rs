@@ -2,7 +2,7 @@
 //! reconnect-with-backoff.
 //!
 //! IDENTIFY sends the web client's `capabilities`
-//! ([`crate::fingerprint::CAPABILITIES`]): a set of switches, each asking for
+//! ([`crate::client_profile::CAPABILITIES`]): a set of switches, each asking for
 //! a newer form of READY or of the events after it. What they change for
 //! RustCord (names from the community's documentation; Discord publishes none):
 //!
@@ -279,7 +279,7 @@ where
 }
 
 /// The `capabilities` IDENTIFY sends (0: none, the classic READY).
-static CAPABILITIES: AtomicU64 = AtomicU64::new(crate::fingerprint::CAPABILITIES);
+static CAPABILITIES: AtomicU64 = AtomicU64::new(crate::client_profile::CAPABILITIES);
 
 /// Developer override of the capabilities sent with IDENTIFY (`None`: none).
 pub fn set_capabilities(capabilities: Option<u64>) {
@@ -299,7 +299,7 @@ fn capabilities(classic: bool) -> Option<u64> {
 fn identify(token: &str, presence: &Value, capabilities: Option<u64>) -> Value {
     let mut d = json!({
         "token": token,
-        "properties": crate::fingerprint::properties(),
+        "properties": crate::client_profile::properties(),
         "presence": presence,
         "compress": false,
     });
@@ -485,7 +485,8 @@ mod ready_lite {
             "resume_gateway_url", "auth_token",
         ],
         nested: &[("guilds", &GUILD)],
-        as_text: &[],
+        // Rencord's Experiments lists them (small: a few numbers each).
+        as_text: &["experiments"],
     };
 
     pub fn parse(json: &str) -> Result<Value, serde_json::Error> {
@@ -620,17 +621,17 @@ where
     // with the same user agent and origin as every REST request, and with
     // the headers in the browser's order, not a bare handshake that no
     // browser makes.
-    let client = match wreq::Client::builder().emulation(crate::fingerprint::browser_emulation()).build() {
+    let client = match wreq::Client::builder().emulation(crate::client_profile::browser_profile()).build() {
         Ok(c) => c,
         Err(e) => return SessionEnd::Reconnect(format!("couldn't connect: {e}")),
     };
     // Big accounts get a READY of tens of MB without compression.
     let mut request = client.websocket(url).max_message_size(256 << 20).max_frame_size(256 << 20);
-    for (name, value) in crate::fingerprint::websocket_headers() {
+    for (name, value) in crate::client_profile::websocket_headers() {
         request = request.header(name, value);
     }
-    let mut order = wreq::header::OrigHeaderMap::with_capacity(crate::fingerprint::WEBSOCKET_HEADER_ORDER.len());
-    for name in crate::fingerprint::WEBSOCKET_HEADER_ORDER {
+    let mut order = wreq::header::OrigHeaderMap::with_capacity(crate::client_profile::WEBSOCKET_HEADER_ORDER.len());
+    for name in crate::client_profile::WEBSOCKET_HEADER_ORDER {
         order.insert(name);
     }
     let request = request.orig_headers(order);
@@ -882,7 +883,7 @@ mod tests {
     fn identify_asks_for_the_compact_ready_unless_told_not_to() {
         let presence = json!({ "status": "online" });
         let with = identify("t", &presence, capabilities(false));
-        assert_eq!(with["d"]["capabilities"], crate::fingerprint::CAPABILITIES);
+        assert_eq!(with["d"]["capabilities"], crate::client_profile::CAPABILITIES);
         assert_eq!(with["d"]["client_state"], json!({ "guild_versions": {} }));
         // After a READY that couldn't be read: the classic one, with neither.
         let without = identify("t", &presence, capabilities(true));
@@ -1006,7 +1007,7 @@ mod tests {
         assert_eq!(p.seq, Some(1));
         assert_eq!(p.name.as_deref(), Some("READY"));
         assert_eq!(p.data["user"]["username"], "me");
-        assert!(p.data.get("experiments").is_none());
+        assert_eq!(p.data["experiments"], "[[1,2,3],[4,5,6]]");
         assert!(p.data.get("notification_settings").is_none());
         assert_eq!(p.data["session_id"], "abc");
         assert_eq!(p.data["read_state"]["entries"][0]["mention_count"], 2);

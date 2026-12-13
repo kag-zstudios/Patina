@@ -55,6 +55,8 @@ pub struct EmbedView {
     visible: bool,
     /// Last bounds + visible region applied (to skip no-op updates).
     placed: Option<([i32; 4], Option<[i32; 4]>)>,
+    /// The plugins' page script it was built with (see [`EmbedView::scripts`]).
+    scripts: String,
 }
 
 fn esc(s: &str) -> String {
@@ -112,7 +114,7 @@ fn is_wrapper(url: &str) -> bool {
 
 impl EmbedView {
     /// A hidden webview showing `html`, at `b` (physical pixels).
-    fn create(parent: &impl HasWindowHandle, html: String, bg: egui::Color32, b: [i32; 4]) -> Result<Self, String> {
+    fn create(parent: &impl HasWindowHandle, html: String, bg: egui::Color32, b: [i32; 4], scripts: &str) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         crate::linux::web_pages_available()?;
         let (send, events) = sync_channel(8);
@@ -134,6 +136,10 @@ impl EmbedView {
             })
             .with_url("rustcord://localhost/")
             .with_autoplay(true)
+            // Rencord's embed plugins (FixSpotifyEmbeds, BetterYouTubeEmbeds):
+            // each checks which player's frame it runs in. (Every frame on
+            // Windows, whatever the flag says.)
+            .with_initialization_script_for_main_only(scripts, false)
             .with_devtools(false)
             // Shown by `place`. It may be made on a mere hover, which mustn't
             // take the keyboard away from the chat.
@@ -166,20 +172,21 @@ impl EmbedView {
             builder.with_https_scheme(true)
         };
         let view = builder.build_as_child(parent).map_err(|e| crate::i18n::trf("Couldn't open the player: {e}", &[("e", &e)]))?;
-        Ok(Self { view, _context: context, html, loads: 0, playing: None, idle_since: Instant::now(), events, fullscreen: false, visible: false, placed: None })
+        Ok(Self { view, _context: context, html, loads: 0, playing: None, idle_since: Instant::now(), events, fullscreen: false, visible: false, placed: None, scripts: scripts.to_owned() })
     }
 
     /// A hidden webview on the blank page, made ahead of a likely click.
-    pub fn warm(parent: &impl HasWindowHandle) -> Result<Self, String> {
-        Self::create(parent, blank(), egui::Color32::BLACK, [0, 0, 640, 360])
+    pub fn warm(parent: &impl HasWindowHandle, scripts: &str) -> Result<Self, String> {
+        Self::create(parent, blank(), egui::Color32::BLACK, [0, 0, 640, 360], scripts)
     }
 
     /// Open a player for `src` (an https iframe URL), to be put over `rect`.
-    pub fn open(parent: &impl HasWindowHandle, key: Key, channel: Id, src: &str, bg: egui::Color32, rect: egui::Rect, ppp: f32) -> Result<Self, String> {
+    #[expect(clippy::too_many_arguments, reason = "the plugins' page script joined the player's place and look")]
+    pub fn open(parent: &impl HasWindowHandle, key: Key, channel: Id, src: &str, bg: egui::Color32, rect: egui::Rect, ppp: f32, scripts: &str) -> Result<Self, String> {
         if !src.starts_with("https://") {
             return Err("This player's address isn't secure (https).".into());
         }
-        let mut v = Self::create(parent, page(src, bg), bg, physical(rect, ppp))?;
+        let mut v = Self::create(parent, page(src, bg), bg, physical(rect, ppp), scripts)?;
         v.playing = Some((key, channel));
         Ok(v)
     }
@@ -203,6 +210,12 @@ impl EmbedView {
             self.idle_since = Instant::now();
         }
         self.hide();
+    }
+
+    /// The plugins' page script this webview runs: one built with another
+    /// is replaced rather than reused, since a webview's scripts are fixed.
+    pub fn scripts(&self) -> &str {
+        &self.scripts
     }
 
     /// How long nothing has been playing (`None` while something is).

@@ -20,6 +20,11 @@ const CORRO: u64 = 1003;
 const BOT: u64 = 1004;
 /// Discord's own system account (official notifications).
 const SYSTEM: u64 = 1005;
+/// A friend, someone blocked and someone ignored, in Vencord Refugees but not
+/// in its member list: Rencord's ServerInfo asks the gateway about them.
+const PEBBLE: u64 = 1006;
+const SPAMMY: u64 = 1007;
+const LOUD: u64 = 1008;
 
 const G_RUST: u64 = 10;
 const C_RUST_TEXT: u64 = 11;
@@ -38,6 +43,8 @@ const C_VEN_CAT: u64 = 21;
 const C_VEN_CHAT: u64 = 22;
 const C_THEMES: u64 = 23;
 const C_MOD_ONLY: u64 = 24;
+/// A voice channel Discord sends obfuscated (Rencord's ShowHiddenChannels).
+const C_STAFF_VOICE: u64 = 28;
 
 const DM_FERRIS: u64 = 30;
 const DM_GROUP: u64 = 31;
@@ -74,6 +81,9 @@ fn user(id: u64) -> Value {
         CORRO => ("corro", "Corro the Unsafe Rusturchin", false, "0005"),
         BOT => ("rencord-bot", "Rencord Bot", true, "0002"),
         SYSTEM => ("discord", "Discord", false, "0000"),
+        PEBBLE => ("pebble", "Pebble", false, "0001"),
+        SPAMMY => ("spammy", "Spammy McSpamface", false, "0002"),
+        LOUD => ("loud", "LOUD NOISES", false, "0003"),
         _ => ("someone", "Someone", false, "0"),
     };
     // Server tags (the chip after the name).
@@ -327,6 +337,7 @@ fn message(id: u64, channel: u64, author: u64, content: &str) -> Value {
             v["reactions"] = json!([
                 { "count": 2, "me": true, "emoji": { "id": null, "name": "👍" } },
                 { "count": 7, "me": false, "emoji": { "id": null, "name": "🎉" } },
+                { "count": 5, "me": false, "me_burst": false, "burst_count": 2, "count_details": { "burst": 2, "normal": 3 }, "burst_colors": ["#ff7a00", "#ffd300"], "emoji": { "id": null, "name": "🔥" } },
             ]);
         }
         return v;
@@ -456,8 +467,16 @@ fn chan(id: u64, kind: u8, name: &str, parent: Option<u64>, position: i32) -> Va
 fn ready() -> Value {
     let mut mod_only = chan(C_MOD_ONLY, 0, "mod-only", Some(C_VEN_CAT), 3);
     // @everyone is denied VIEW_CHANNEL here, so RustCord's permission
-    // calculation hides it like the official client would.
-    mod_only["permission_overwrites"] = json!([{ "id": G_VEN.to_string(), "type": 0, "allow": "0", "deny": "1024" }]);
+    // calculation hides it like the official client would; Crab may see it.
+    mod_only["permission_overwrites"] = json!([
+        { "id": G_VEN.to_string(), "type": 0, "allow": "0", "deny": "1024" },
+        { "id": ROLES[0].1.to_string(), "type": 0, "allow": "1024", "deny": "0" },
+    ]);
+    // A channel you can't see, as Discord sends one now: a placeholder name,
+    // the obfuscated flag and only @everyone's denial.
+    let mut staff_voice = chan(C_STAFF_VOICE, 2, "___hidden___", Some(C_VEN_CAT), 4);
+    staff_voice["flags"] = json!(1 << 17);
+    staff_voice["permission_overwrites"] = json!([{ "id": G_VEN.to_string(), "type": 0, "allow": "0", "deny": "1024" }]);
     // A user limit, for Discord's "people / limit" pill on the row.
     let mut hangout = chan(C_HANGOUT, 2, "Hangout", Some(C_RUST_VOICE_CAT), 0);
     hangout["user_limit"] = json!(5);
@@ -485,11 +504,13 @@ fn ready() -> Value {
             {
                 "id": G_VEN.to_string(), "name": "Vencord Refugees", "icon": null, "owner_id": FERRIS.to_string(),
                 "roles": roles_json(G_VEN),
+                "voice_states": [{ "user_id": FERRIS.to_string(), "channel_id": C_STAFF_VOICE.to_string() }],
                 "channels": [
                     chan(C_VEN_CAT, 4, "Chat", None, 0),
                     chan(C_VEN_CHAT, 0, "chat", Some(C_VEN_CAT), 0),
                     chan(C_THEMES, 0, "themes", Some(C_VEN_CAT), 1),
                     mod_only,
+                    staff_voice,
                 ],
             },
         ],
@@ -524,6 +545,9 @@ fn ready() -> Value {
             { "id": FERRIS.to_string(), "type": 1, "user": user(FERRIS) },
             { "id": CLIPPY.to_string(), "type": 1, "user": user(CLIPPY) },
             { "id": CORRO.to_string(), "type": 3, "user": user(CORRO) },
+            { "id": PEBBLE.to_string(), "type": 1, "user": user(PEBBLE) },
+            { "id": SPAMMY.to_string(), "type": 2, "user": user(SPAMMY) },
+            { "id": LOUD.to_string(), "type": 0, "user_ignored": true, "user": user(LOUD) },
         ],
         "sessions": [{ "session_id": "all", "status": "online" }],
     })
@@ -554,6 +578,22 @@ fn member_list(guild: u64) -> Value {
     json!({
         "guild_id": guild.to_string(), "id": "everyone", "member_count": 5, "online_count": 5,
         "ops": [{ "op": "SYNC", "range": [0, 99], "items": items }],
+    })
+}
+
+/// Op 8's answer: the requested people who are in `guild`, with the rest
+/// as `not_found`, in one chunk.
+fn members_chunk(guild: u64, users: &[Id]) -> Value {
+    let member = |u: u64| match u {
+        ME | FERRIS | CLIPPY | CORRO | BOT => true,
+        PEBBLE | SPAMMY | LOUD => guild == G_VEN,
+        _ => false,
+    };
+    let (found, missing): (Vec<u64>, Vec<u64>) = users.iter().map(|u| u.0).partition(|u| member(*u));
+    let members: Vec<Value> = found.iter().map(|u| json!({ "user": user(*u), "roles": member_roles(*u, guild), "joined_at": iso(now_ms() - 200 * 86_400_000) })).collect();
+    json!({
+        "guild_id": guild.to_string(), "members": members, "chunk_index": 0, "chunk_count": 1,
+        "not_found": missing.iter().map(u64::to_string).collect::<Vec<_>>(),
     })
 }
 
@@ -936,6 +976,15 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                     em.emit(Event::Messages { channel, before, result: Ok(msgs) });
                 });
             }
+            // (Demo channels are short: their newest page holds them whole.)
+            Command::FetchMessagesAfter { channel, after } => {
+                let page = if blank() { Vec::new() } else { history(channel.0, None) };
+                page.iter().for_each(|v| state.remember(v));
+                let mut msgs: Vec<Message> = page.iter().filter_map(|v| Message::deserialize(v).ok()).filter(|m| m.id > after).collect();
+                msgs.sort_by_key(|m| m.id);
+                msgs.truncate(50);
+                em.emit(Event::MessagesAfter { channel, after, result: Ok(msgs) });
+            }
             Command::FetchBytes(url) => {
                 let result = state
                     .files
@@ -1020,7 +1069,7 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                     }
                 });
             }
-            Command::Edit { channel, id, content } => {
+            Command::Edit { channel, id, content } | Command::EditWithFiles { channel, id, content, .. } => {
                 dispatch(&em, "MESSAGE_UPDATE", json!({
                     "id": id.to_string(), "channel_id": channel.to_string(),
                     "guild_id": guild_of(channel.0).map(|g| g.to_string()),
@@ -1032,10 +1081,15 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 dispatch(&em, "MESSAGE_DELETE", json!({ "id": id.to_string(), "channel_id": channel.to_string() }));
                 em.emit(Event::MessageChanged { channel, msg: id, deleted: true, error: None });
             }
-            Command::React { channel, msg, emoji, add } => {
+            Command::React { channel, msg, emoji, add, burst } => {
                 let event = if add { "MESSAGE_REACTION_ADD" } else { "MESSAGE_REACTION_REMOVE" };
                 let (name, mut data) = reaction_event(event, channel, msg, ME, "");
                 data["emoji"] = serde_json::to_value(&emoji).unwrap_or_default();
+                if burst {
+                    data["burst"] = json!(true);
+                    data["type"] = json!(1);
+                    data["burst_colors"] = json!(["#ffd300", "#ff7a00"]);
+                }
                 dispatch(&em, &name, data);
             }
             Command::Pin { channel, msg, pinned } => {
@@ -1082,7 +1136,8 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 hits.truncate(25);
                 em.emit(Event::Search { query, result: Ok((hits.len() as u64, hits)) });
             }
-            Command::RequestMembers { .. } | Command::SearchMembers { .. } => {}
+            Command::RequestMembers { guild, users } => dispatch(&em, "GUILD_MEMBERS_CHUNK", members_chunk(guild.0, &users)),
+            Command::SearchMembers { .. } => {}
             Command::StreamCreate { .. } | Command::StreamWatch(_) | Command::StreamDelete(_) | Command::StreamSetPaused { .. } => {}
             Command::GoLiveConnect { .. } | Command::WatchConnect { .. } => {}
             Command::MemberRole { .. }
@@ -1146,7 +1201,8 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 em.emit(Event::SpotifyPlayer(Ok((Some(player.clone()), Vec::new()))));
             }
             Command::AddServer { request, .. } => em.emit(Event::AddServer { request, result: Err("Demo mode: nothing is changed on Discord.".into()), captcha: None }),
-            Command::CreateInvite { channel, .. } => em.emit(Event::Invite { channel, result: Ok("https://discord.gg/rustcord-demo".into()) }),
+            Command::CreateInvite { channel, max_age, max_uses, temporary, .. } => em.emit(Event::Invite { channel, result: Ok("https://discord.gg/rustcord-demo".into()), captcha: None, max_age, max_uses, temporary }),
+            Command::ForumPost { post, kind, .. } => em.emit(Event::ForumPost { post, kind, result: Ok("Demo mode: nothing is changed on Discord.".into()) }),
             Command::SendInvite { user, .. } => em.emit(Event::InviteSent { user, result: Ok(()) }),
             Command::Ignore { user, on } => em.emit(Event::Ignored { user, on, result: Ok(()) }),
             Command::AnswerRequest { channel, accept } => {
@@ -1162,7 +1218,9 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
             }
             Command::FetchShop => em.emit(Event::Shop(Err("The Shop comes from Discord, so it needs a real account (this is the demo).".into()))),
             Command::FetchNitro => em.emit(Event::Nitro(Ok(Vec::new()))),
-            Command::VoiceConnect { .. } | Command::VoiceDisconnect | Command::VoiceMoved(_) | Command::VoiceSelfState { .. } | Command::Camera(_) | Command::SpotifyPoll { .. } | Command::VoiceUserVolume { .. } | Command::VoiceBitrate(_) | Command::GatewaySend(_) | Command::RpcUser(_) | Command::RpcActivities(_) | Command::DetectedGame(_) | Command::FetchDetectables(_) | Command::PresenceSettings(_) => {}
+            Command::VoiceConnect { .. } | Command::VoiceDisconnect | Command::VoiceMoved(_) | Command::VoiceSelfState { .. } | Command::Camera(_) | Command::SpotifyPoll { .. } | Command::VoiceUserVolume { .. } | Command::VoiceBitrate(_) | Command::GatewaySend(_) | Command::RpcUser(_) | Command::RpcActivities(_) | Command::DetectedGame(_) | Command::FetchDetectables(_) | Command::PresenceSettings(_) | Command::PresencePlugins(_) => {}
+            // (The demo contacts no plugin services.)
+            Command::PluginHttp { .. } | Command::XsOverlay { .. } => {}
             Command::VoiceState { .. } => em.emit(Event::Error("Voice needs a real account (this is the demo).".into())),
             // Who reacted (the reaction tooltip).
             Command::Api { tag, path, .. } if path.contains("/reactions/") => {

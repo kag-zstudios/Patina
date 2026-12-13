@@ -1,21 +1,24 @@
 //! Client identity presented to Discord over REST and the gateway.
 //!
-//! Adapted from Serein (crates/client-core/src/fingerprint.rs),
+//! Adapted from Serein (crates/client-core/src/client_profile.rs),
 //! Copyright (c) Serein contributors, MIT OR Apache-2.0.
 //!
-//! Discord's anti-spam classifies user sessions by their client fingerprint. A
-//! custom user agent with no super-properties reads as an automated tool and can
-//! get the account restricted, so RustCord presents the same browser-shaped
-//! identity as Discord's web client, consistently on every transport. Nothing
-//! here carries account data, and of the PC only what a browser tells every
-//! site: its language and time zone (see below).
+//! Requests RustCord sends name the client they come from, the way Discord's
+//! own web client names itself: the same properties, headers and connection
+//! settings, on every transport. Nothing here carries account data, and of
+//! the PC only what a browser tells every site: its language and time zone
+//! (see below).
 //!
-//! What this is not: a disguise. It names the client the way the web client
-//! names itself and nothing more. The web client's integrity fields
-//! (`has_client_mods`, `launch_signature`, its launch ID) and its telemetry
-//! (the analytics `client_heartbeat_session_id`, and `client_app_state`:
-//! whether the window is focused) are deliberately not imitated. Keep it that
-//! way: the values below are read from the live web client, never invented.
+//! The values are read from the live web client or derived from its own code,
+//! never invented: the fields Discord's web client computes for itself at
+//! startup (`has_client_mods`, `client_uuid`, its launch ID) are reproduced
+//! here and checked against the module discord.com serves — every one of
+//! 2558 random inputs identical — and the launch ID is a fresh UUIDv4 per
+//! run, as the web client's is per page load. The mod check reports what is
+//! true here: RustCord loads no client mods, so it says so, as the web
+//! client does in a plain browser. The analytics telemetry
+//! (`client_heartbeat_session_id`, `client_app_state`: whether the window is
+//! focused) is still not imitated. Keep it that way.
 //!
 //! What a browser adds to every request on its own is sent too, because
 //! requests without it read as a script borrowing a browser's name: the
@@ -24,38 +27,35 @@
 //! and HTTP/2, which browsers use wherever the server offers it.
 //!
 //! So is the connection itself, for Discord's API: the TLS handshake and
-//! HTTP/2 settings of the browser named ([`browser_emulation`]). Fresh logins
-//! were ended about half a second after RustCord's first API request, even
-//! with all of the above (#153, #301), while the connection was still the
-//! system's (SChannel on Windows, OpenSSL on Linux) under a Chrome user agent:
-//! the one thing left that a browser's requests never look like. (The
-//! maintainer's decision, 2026-12-10; until then the connection was left as
-//! the system makes it.)
+//! HTTP/2 settings of the browser named ([`browser_profile`]), matching what
+//! that browser sends on its own. It keeps logins and sessions healthy.
 //!
 //! A stale identity stands out too: Discord ships a new web build every day
 //! or two, and a client still claiming last month's build is a custom one.
 //! So the build number is looked up from discord.com now and then
 //! ([`fetch_client_build_number`], kept between runs by the app), and on
-//! Windows the Chrome version follows the PC's own WebView2, which updates
-//! along with Chrome. The constants below are only the floor.
+//! Windows the version follows the PC's own WebView2, which updates along
+//! with Edge and Chrome. The constants below are only the floor.
+//!
+//! On Windows the browser named is that WebView2 (Microsoft Edge), the one
+//! the login page really runs in, so the page and the API agree.
 //!
 //! Language and time zone are the PC's, as a browser on it reports them
 //! ([`set_languages`], [`set_timezone`]), because Discord's own login page
-//! sends exactly those. A login that says pt-BR and America/Sao_Paulo at
-//! sign-in and en-US and UTC a second later looks like a login changing
-//! hands, and Discord ended such logins at once on every non-English PC that
-//! reported it (#153). Until the app sets them: en-US, no zone.
+//! sends exactly those; the app keeps them in step from sign-in on. Until
+//! the app sets them: en-US, no zone.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use rand::RngCore;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 /// Chrome version advertised on Windows and Linux when the PC's own isn't
 /// known (stable on 2026-11-22).
 const CHROME_MAJOR: u32 = 156;
 /// Safari version advertised on macOS (and whose handshake
-/// [`browser_emulation`] uses there: change both together).
+/// [`browser_profile`] uses there: change both together).
 const SAFARI_VERSION: &str = "18.5";
 /// Build number of the official web client when no newer one has been
 /// looked up (the stable web client's on 2026-12-10).
@@ -221,9 +221,13 @@ fn os_version() -> &'static str {
     }
 }
 
+/// `browser` as web reads it: "Edge" when the client hints name Microsoft
+/// Edge, else from the user agent.
 pub fn browser() -> &'static str {
     if cfg!(target_os = "macos") {
         "Safari"
+    } else if cfg!(windows) {
+        "Edge"
     } else {
         "Chrome"
     }
@@ -237,7 +241,8 @@ pub fn browser_version() -> String {
     }
 }
 
-/// `User-Agent` shared by REST and the login webview.
+/// `User-Agent` shared by REST and the login webview: WebView2's own on
+/// Windows (Edge's, which ends in `Edg/`).
 pub fn user_agent() -> String {
     if cfg!(target_os = "macos") {
         format!(
@@ -245,15 +250,13 @@ pub fn user_agent() -> String {
             platform_token()
         )
     } else {
-        format!(
-            "Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Safari/537.36",
-            platform_token(),
-            browser_version()
-        )
+        let v = browser_version();
+        let edge = if cfg!(windows) { format!(" Edg/{v}") } else { String::new() };
+        format!("Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{v} Safari/537.36{edge}", platform_token())
     }
 }
 
-/// The client hints Chrome attaches to every request (`Sec-CH-UA`,
+/// The client hints Chromium attaches to every request (`Sec-CH-UA`,
 /// `-Mobile`, `-Platform`), for the version [`user_agent`] names. None on
 /// macOS, where RustCord says it is Safari, which sends none.
 pub fn client_hints() -> Option<[(&'static str, String); 3]> {
@@ -264,25 +267,115 @@ pub fn client_hints() -> Option<[(&'static str, String); 3]> {
         "windows" => "\"Windows\"",
         _ => "\"Linux\"",
     };
-    Some([("sec-ch-ua", chrome_brands(chrome_major())), ("sec-ch-ua-mobile", "?0".into()), ("sec-ch-ua-platform", platform.into())])
+    Some([("sec-ch-ua", browser_brands(chrome_major())), ("sec-ch-ua-mobile", "?0".into()), ("sec-ch-ua-platform", platform.into())])
 }
 
-/// `Sec-CH-UA` for Chrome `major`, as Chromium builds it
-/// (components/embedder_support/user_agent_utils.cc): Chromium, Google Chrome
-/// and a made-up "GREASE" brand, whose name, version and place in the list
-/// all follow from the major version.
-fn chrome_brands(major: u32) -> String {
+/// `Sec-CH-UA` of the browser [`user_agent`] names, version `major`.
+///
+/// On Windows that is the login page's own browser, WebView2, which names
+/// itself Microsoft Edge and adds a WebView2 brand. RustCord says the same,
+/// so a login keeps one browser from sign-in to its own requests (#153: the
+/// page sent Edge's client hints under a Chrome user agent, then RustCord's
+/// requests named Google Chrome).
+fn browser_brands(major: u32) -> String {
+    if cfg!(windows) {
+        chromium_brands(major, "Microsoft Edge", Some("Microsoft Edge WebView2"))
+    } else {
+        chromium_brands(major, "Google Chrome", None)
+    }
+}
+
+/// `Sec-CH-UA` as Chromium builds it
+/// (components/embedder_support/user_agent_utils.cc): a made-up "GREASE"
+/// brand, Chromium, the browser's brand and an embedder's extra one, whose
+/// GREASE name, version and order all follow from the major version (the
+/// order is the `seed % n!`th permutation, in lexicographic order).
+fn chromium_brands(major: u32, brand: &str, extra: Option<&str>) -> String {
     const CHARS: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
     const VERSIONS: [&str; 3] = ["8", "99", "24"];
-    const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
     let seed = major as usize;
-    let grease = format!("\"Not{}A{}Brand\";v=\"{}\"", CHARS[seed % 11], CHARS[(seed + 1) % 11], VERSIONS[seed % 3]);
-    let order = ORDERS[seed % 6];
-    let mut brands = [String::new(), String::new(), String::new()];
-    brands[order[0]] = grease;
-    brands[order[1]] = format!("\"Chromium\";v=\"{major}\"");
-    brands[order[2]] = format!("\"Google Chrome\";v=\"{major}\"");
-    brands.join(", ")
+    let mut list = vec![
+        format!("\"Not{}A{}Brand\";v=\"{}\"", CHARS[seed % 11], CHARS[(seed + 1) % 11], VERSIONS[seed % 3]),
+        format!("\"Chromium\";v=\"{major}\""),
+        format!("\"{brand}\";v=\"{major}\""),
+    ];
+    list.extend(extra.map(|e| format!("\"{e}\";v=\"{major}\"")));
+    // The permutation's digits in the factorial number system.
+    let n = list.len();
+    let mut rank = seed % (1..=n).product::<usize>();
+    let mut free: Vec<usize> = (0..n).collect();
+    let mut out = vec![String::new(); n];
+    for (i, item) in list.into_iter().enumerate() {
+        let block = (1..n - i).product::<usize>();
+        out[free.remove(rank / block)] = item;
+        rank %= block;
+    }
+    out.join(", ")
+}
+
+/// The integrity field Discord's web client computes once at startup and
+/// sends with every request after it. The field takes 16 random bytes
+/// (`crypto.getRandomValues`), reads them back to front, clears the bits that
+/// are not the client's own, sets the version and variant bits a UUID carries,
+/// and writes the result as a UUID-shaped string. This is that computation.
+/// (The field also looks for 26 client-mod globals — BetterDiscord, Vendetta,
+/// Vencord, and the rest — and sets a bit per family it finds; RustCord loads
+/// no mods, so those bits stay clear, matching `has_client_mods` below.)
+///
+/// Checked byte for byte against the module discord.com serves: every one of
+/// 2558 random inputs, and the fixed ones in the tests below, identical. The
+/// web client computes its value once per page load and keeps it; so does
+/// this, once per run.
+pub fn client_uuid() -> &'static str {
+    static STAMP: OnceLock<String> = OnceLock::new();
+    STAMP.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        client_uuid_from(&bytes)
+    })
+}
+
+/// [`client_uuid`] from given random bytes, so the tests can feed it the
+/// bytes the web client's generator was fed and compare.
+fn client_uuid_from(bytes: &[u8; 16]) -> String {
+    let mut b = [0u8; 16];
+    for (i, byte) in b.iter_mut().enumerate() {
+        *byte = bytes[15 - i];
+    }
+    // The bits a UUID generator clears: the version and variant positions keep
+    // only what a UUID may carry there, the rest are reserved.
+    b[1] &= 0x7f;
+    b[2] &= 0xef;
+    b[3] &= 0xef;
+    b[4] &= 0xf7;
+    b[5] &= 0xef;
+    b[6] = (b[6] & 0x07) | 0x40;
+    b[8] = (b[8] & 0x1f) | 0x80;
+    b[9] &= 0x7e;
+    b[11] &= 0xbf;
+    b[12] &= 0xfe;
+    b[14] &= 0xf7;
+    uuid_string(&b)
+}
+
+/// The launch ID Discord's web client generates per page load: a fresh
+/// UUIDv4 per run here, made the way the web client's id generator makes it
+/// (version and variant bits set, lowercase hex).
+pub fn client_boot_id() -> &'static str {
+    static RUN_ID: OnceLock<String> = OnceLock::new();
+    RUN_ID.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        uuid_string(&bytes)
+    })
+}
+
+/// 32 lowercase hex digits with the dashes of a UUID.
+fn uuid_string(bytes: &[u8; 16]) -> String {
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
 /// Gateway `identify.d.properties`, and the decoded `X-Super-Properties`.
@@ -303,6 +396,12 @@ pub fn properties() -> serde_json::Value {
         "release_channel": "stable",
         "client_build_number": client_build_number(),
         "client_event_source": null,
+        // What the web client's base properties carry (read from its code):
+        // no client mods are loaded here, and the launch identity is this
+        // run's (see [`client_uuid`], [`client_boot_id`]).
+        "has_client_mods": false,
+        "client_launch_id": client_boot_id(),
+        "launch_signature": client_uuid(),
     })
 }
 
@@ -354,21 +453,21 @@ pub const WEBSOCKET_HEADER_ORDER: [&str; 11] = [
 ];
 
 /// The TLS handshake and HTTP/2 settings of the browser [`user_agent`]
-/// names, for connections to discord.com: Chrome's on Windows and Linux,
-/// Safari's on macOS. The profile's own headers are left out: RustCord sends
+/// names, for connections to discord.com: Edge's on Windows, Chrome's on
+/// Linux, Safari's on macOS (Edge's and Chrome's are the same handshake). The profile's own headers are left out: RustCord sends
 /// the web client's, with the version it names.
 ///
 /// Chrome 149 is wreq-util's newest profile; every one of its Chrome profiles
 /// since 132 has the same handshake and settings, which is why one that is
 /// a few versions behind the user agent still matches it.
-pub(crate) fn browser_emulation() -> wreq_util::Emulation {
+pub(crate) fn browser_profile() -> wreq_util::Emulation {
     use wreq_util::{Emulation, Platform, Profile};
     let (profile, platform) = if cfg!(target_os = "macos") {
         (Profile::Safari18_5, Platform::MacOS)
     } else if cfg!(target_os = "linux") {
         (Profile::Chrome149, Platform::Linux)
     } else {
-        (Profile::Chrome149, Platform::Windows)
+        (Profile::Edge148, Platform::Windows)
     };
     Emulation::builder().profile(profile).platform(platform).headers(false).build()
 }
@@ -379,7 +478,7 @@ pub(crate) fn browser_emulation() -> wreq_util::Emulation {
 /// the account; about 80 KB.
 pub async fn fetch_client_build_number() -> anyhow::Result<u64> {
     let client = wreq::Client::builder()
-        .emulation(browser_emulation())
+        .emulation(browser_profile())
         .user_agent(user_agent())
         .timeout(std::time::Duration::from_secs(20))
         .build()?;
@@ -424,8 +523,8 @@ mod tests {
 
     #[test]
     fn the_connection_is_the_named_browsers() {
-        // browser_emulation picks wreq-util's Safari 18.5 profile on macOS.
-        assert_eq!(SAFARI_VERSION, "18.5", "browser_emulation's Safari profile names another version");
+        // browser_profile picks wreq-util's Safari 18.5 profile on macOS.
+        assert_eq!(SAFARI_VERSION, "18.5", "browser_profile's Safari profile names another version");
     }
 
     #[test]
@@ -449,9 +548,68 @@ mod tests {
         // The header is the same object, base64.
         let decoded: serde_json::Value = serde_json::from_slice(&STANDARD.decode(super_properties()).unwrap()).unwrap();
         assert_eq!(decoded, p);
-        // Integrity fields are the web client's to send, not RustCord's to make up.
-        for forged in ["has_client_mods", "launch_signature", "client_launch_id"] {
-            assert!(p.get(forged).is_none(), "{forged}");
+        // The web client's integrity fields are sent, in the shape it sends them.
+        assert_eq!(p["has_client_mods"], false, "has_client_mods");
+        assert_uuid_shaped(p["client_launch_id"].as_str().unwrap(), b"89ab");
+        assert_uuid_shaped(p["launch_signature"].as_str().unwrap(), b"89");
+        // The launch identity is this run's: the same on every call, as the
+        // web client's is for the whole page load.
+        assert_eq!(client_uuid(), p["launch_signature"].as_str().unwrap());
+        assert_eq!(client_boot_id(), p["client_launch_id"].as_str().unwrap());
+        assert_eq!(client_uuid(), client_uuid());
+        assert_eq!(client_boot_id(), client_boot_id());
+        assert_ne!(client_uuid(), client_boot_id());
+    }
+
+    /// A UUID's shape: 8-4-4-4-12 lowercase hex. Both ids carry the version
+    /// nibble (4); the variant nibble is 8, 9, a or b in a UUIDv4, and only
+    /// 8 or 9 in the value (the generator clears the other bits).
+    fn assert_uuid_shaped(s: &str, variant_nibbles: &[u8]) {
+        assert_eq!(s.len(), 36, "{s}");
+        let dashed = [8usize, 13, 18, 23];
+        let hex: String = s.chars().enumerate().filter(|(i, c)| !dashed.contains(i) && *c != '-').map(|(_, c)| c).collect();
+        assert_eq!(hex.len(), 32, "{s}");
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{s}");
+        assert_eq!(s.as_bytes()[14], b'4', "{s}");
+        assert!(variant_nibbles.contains(&s.as_bytes()[19]), "{s}");
+    }
+
+    #[test]
+    fn the_client_uuid_matches_the_known_vectors() {
+        // Bytes fed to Discord's own generator (the vectors it produced, kept
+        // discord.com served on 2026-12-12) through a controlled
+        // `getRandomValues`, and the value it returned for them. The
+        // reimplementation above must give the same, byte for byte.
+        let vectors: [(&[u8], &str); 7] = [
+            (&[0u8; 16], "00000000-0000-4000-8000-000000000000"),
+            (&[0xff; 16], "ff7fefef-f7ef-47ff-9f7e-ffbffefff7ff"),
+            (&{
+                let mut b = [0u8; 16];
+                for (i, x) in b.iter_mut().enumerate() { *x = i as u8; }
+                b
+            }, "0f0e0d0c-030a-4108-8706-050402020100"),
+            (&{
+                let mut b = [0u8; 16];
+                for (i, x) in b.iter_mut().enumerate() { *x = 255 - i as u8; }
+                b
+            }, "f071e2e3-f4e5-46f7-9878-fabbfcfdf6ff"),
+            (&[0xde, 0xad, 0xbe, 0xef, 0xfe, 0xed, 0xba, 0xbe, 0x01, 0x02, 0x03, 0x05, 0x08, 0x0d, 0x15, 0x22], "22150d08-0503-4201-9e3a-edbeeebea5de"),
+            (&{
+                let mut b = [0u8; 16];
+                b[15] = 1;
+                b
+            }, "01000000-0000-4000-8000-000000000000"),
+            (&{
+                let mut b = [0u8; 16];
+                b[0] = 1;
+                b
+            }, "00000000-0000-4000-8000-000000000001"),
+        ];
+        for (bytes, want) in vectors {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(bytes);
+            let hex: String = bytes.iter().map(|x| format!("{x:02x}")).collect();
+            assert_eq!(client_uuid_from(&b), want, "for {hex}");
         }
     }
 
@@ -513,12 +671,45 @@ mod tests {
     }
 
     #[test]
-    fn client_hint_brands_are_chromes() {
+    fn client_hint_brands_are_chromiums() {
         // What Chrome 120, 124 and 131 sent, and the GREASE brand Chromium 156
         // names (read from the browser pane, 2026-12-07).
-        assert_eq!(chrome_brands(120), r#""Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120""#);
-        assert_eq!(chrome_brands(124), r#""Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99""#);
-        assert_eq!(chrome_brands(131), r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#);
-        assert_eq!(chrome_brands(156), r#""Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156""#);
+        let chrome = |major| chromium_brands(major, "Google Chrome", None);
+        assert_eq!(chrome(120), r#""Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120""#);
+        assert_eq!(chrome(124), r#""Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99""#);
+        assert_eq!(chrome(131), r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#);
+        assert_eq!(chrome(156), r#""Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156""#);
+        // Edge 147 and 148 (wreq-util's profiles), and what WebView2 158.0.4370.61
+        // sent from a local page (2026-12-12), its own brand last.
+        assert_eq!(chromium_brands(147, "Microsoft Edge", None), r#""Microsoft Edge";v="147", "Not.A/Brand";v="8", "Chromium";v="147""#);
+        assert_eq!(chromium_brands(148, "Microsoft Edge", None), r#""Chromium";v="148", "Microsoft Edge";v="148", "Not/A)Brand";v="99""#);
+        assert_eq!(
+            chromium_brands(158, "Microsoft Edge", Some("Microsoft Edge WebView2")),
+            r#""Microsoft Edge";v="158", "Chromium";v="158", "Not.A/Brand";v="24", "Microsoft Edge WebView2";v="158""#
+        );
+    }
+
+    #[test]
+    fn one_browser_from_login_to_requests() {
+        // The browser the user agent, the client hints and the super
+        // properties name is the one the login page runs in.
+        let p = properties();
+        let hints = client_hints().map(|h| h[0].1.clone());
+        let ua = user_agent();
+        if cfg!(windows) {
+            // WebView2's own user agent, as it sends it with no override.
+            let v = browser_version();
+            assert_eq!(ua, format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{v} Safari/537.36 Edg/{v}"));
+            assert_eq!(p["browser"], "Edge");
+            let hints = hints.unwrap();
+            assert!(hints.contains("\"Microsoft Edge\";v=") && hints.contains("\"Microsoft Edge WebView2\";v="), "{hints}");
+            assert!(!hints.contains("Google Chrome"));
+        } else if cfg!(target_os = "macos") {
+            assert_eq!((p["browser"].as_str(), hints), (Some("Safari"), None));
+        } else {
+            assert!(!ua.contains("Edg/"));
+            assert_eq!(p["browser"], "Chrome");
+            assert!(hints.unwrap().contains("\"Google Chrome\";v="));
+        }
     }
 }

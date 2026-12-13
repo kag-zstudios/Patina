@@ -6,6 +6,9 @@ use crate::app::RustCord;
 use crate::style::{icon, icon_font};
 use discord::model::{Id, ReactionEmoji, User};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Frame, Key, Margin, Order, Rect, RichText, ScrollArea, Sense, Stroke};
+use rencord::plugins::who_reacted::{self, Reactors};
+use serde::Deserialize;
+use serde_json::Value;
 
 pub struct ReactionsDialog {
     pub channel: Id,
@@ -28,6 +31,80 @@ fn emoji_image(e: &ReactionEmoji) -> Option<String> {
 }
 
 impl RustCord {
+    /// How many times `emoji` is used on the message as a normal reaction
+    /// (WhoReacted's list; super reactions are counted apart).
+    fn reaction_count(&self, channel: Id, msg: Id, emoji: &ReactionEmoji) -> u32 {
+        self.store.message(channel, msg).and_then(|m| m.reactions.iter().find(|r| r.emoji.same(emoji))).map_or(0, |r| r.normals())
+    }
+
+    /// A reaction event from the gateway, and what WhoReacted knows of it.
+    pub fn reaction_event(&mut self, event: &str, d: &Value) {
+        let (Some(channel), Some(msg)) = (Id::from_value(&d["channel_id"]), Id::from_value(&d["message_id"])) else { return };
+        let emoji = ReactionEmoji::deserialize(&d["emoji"]).unwrap_or_default();
+        let key = (msg, super::message_motion::emoji_key(&emoji));
+        match event {
+            "MESSAGE_REACTION_REMOVE_ALL" => self.who_reacted.retain(|(m, _), _| *m != msg),
+            "MESSAGE_REACTION_REMOVE_EMOJI" => {
+                self.who_reacted.remove(&key);
+            }
+            _ => {}
+        }
+        // (A super reaction isn't in WhoReacted's list of normal ones.)
+        let burst = d["burst"].as_bool().unwrap_or(false) || d["type"].as_u64() == Some(1);
+        let user = Id::from_value(&d["user_id"]).filter(|_| !burst && self.who_reacted.contains_key(&key));
+        let before = self.reaction_count(channel, msg, &emoji);
+        self.store.reaction_event(event, d);
+        if let Some(user) = user {
+            let who = User::deserialize(&d["member"]["user"]).ok().or_else(|| self.store.users.get(&user).cloned());
+            self.reactor_changed(key, before, channel, msg, &emoji, user, event == "MESSAGE_REACTION_ADD", who.as_ref());
+        }
+    }
+
+    /// Your reaction added or taken away, shown before Discord answers
+    /// (`burst`: your super reaction).
+    pub fn my_reaction(&mut self, channel: Id, msg: Id, emoji: ReactionEmoji, add: bool, burst: bool) {
+        let key = (msg, super::message_motion::emoji_key(&emoji));
+        let before = self.reaction_count(channel, msg, &emoji);
+        self.store.my_reaction(channel, msg, emoji.clone(), add, burst);
+        if let (false, true, Some(me)) = (burst, self.who_reacted.contains_key(&key), self.store.me.clone()) {
+            self.reactor_changed(key, before, channel, msg, &emoji, me.id, add, Some(&me));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reactor_changed(&mut self, key: (Id, u64), before: u32, channel: Id, msg: Id, emoji: &ReactionEmoji, user: Id, add: bool, who: Option<&User>) {
+        let after = self.reaction_count(channel, msg, emoji);
+        if self.who_reacted.get_mut(&key).is_some_and(|r| !r.note(before, after, user, add, who)) {
+            self.who_reacted.remove(&key);
+        }
+    }
+
+    /// WhoReacted: keep who the hovered reaction's lookup (tag `tag`, made
+    /// while it was used `count` times) finds, now or when it arrives.
+    pub fn want_reactors(&mut self, tag: &str, msg: Id, emoji: &ReactionEmoji, count: u32) {
+        let key = (msg, super::message_motion::emoji_key(emoji));
+        match self.api_result(tag) {
+            Some(Ok(v)) => {
+                if Reactors::is_news(self.who_reacted.get(&key), count, v.as_array().map_or(0, Vec::len)) {
+                    let v = v.clone();
+                    self.reactors_found(key, count, &v);
+                }
+            }
+            Some(Err(_)) => {}
+            None => {
+                self.who_reacted_wanted.insert(tag.to_string(), (key, count));
+            }
+        }
+    }
+
+    /// A list of who used a reaction arrived (see [`Self::want_reactors`]).
+    pub fn reactors_found(&mut self, key: (Id, u64), count: u32, v: &Value) {
+        let Ok(users) = Vec::<User>::deserialize(v) else { return };
+        if Reactors::is_news(self.who_reacted.get(&key), count, users.len()) {
+            self.who_reacted.insert(key, Reactors::new(count, users));
+        }
+    }
+
     /// Open the dialog on `emoji` (or the first reaction).
     pub fn open_reactions(&mut self, channel: Id, msg: Id, emoji: Option<&ReactionEmoji>) {
         let selected = self
@@ -74,6 +151,13 @@ impl RustCord {
                 Err(e) => Err(e.clone()),
             })
         };
+        // (WhoReacted keeps the longer list for the avatars.)
+        if let Some(Ok(list)) = &users {
+            let key = (msg, super::message_motion::emoji_key(&current.emoji));
+            if !list.is_empty() && self.rencord.enabled(who_reacted::ID).is_some() && Reactors::is_news(self.who_reacted.get(&key), current.count, list.len()) {
+                self.who_reacted.insert(key, Reactors::new(current.count, list.clone()));
+            }
+        }
 
         let screen = ctx.screen_rect();
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape));

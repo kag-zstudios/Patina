@@ -723,6 +723,9 @@ impl UserProfile {
     }
 
     pub fn banner_url(&self) -> Option<String> {
+        if let Some(url) = self.user.banner_override() {
+            return Some(url);
+        }
         let hash = self
             .user_profile
             .as_ref()
@@ -800,6 +803,12 @@ impl User {
     }
 
     pub fn display_name(&self) -> &str {
+        // (EditUsers: the name you chose for them wins.)
+        if let Some(o) = user_override(self.id) {
+            if let Some(name) = o.global_name.as_deref().or(o.username.as_deref()).filter(|s| !s.is_empty()) {
+                return name;
+            }
+        }
         self.global_name
             .as_deref()
             .filter(|s| !s.is_empty())
@@ -807,6 +816,9 @@ impl User {
     }
 
     pub fn avatar_url(&self, size: u32) -> Option<String> {
+        if let Some(url) = user_override(self.id).and_then(|o| o.avatar_url.clone()) {
+            return Some(url);
+        }
         self.avatar.as_ref().map(|hash| {
             format!(
                 "https://cdn.discordapp.com/avatars/{}/{}.png?size={}",
@@ -917,9 +929,54 @@ pub fn emoji_url(id: Id, animated: bool, size: u32) -> String {
     format!("https://cdn.discordapp.com/emojis/{id}.{}?size={size}", if animated { "gif" } else { "png" })
 }
 
+/// How you've chosen to see someone on this computer (Rencord's EditUsers):
+/// the name and pictures shown instead of theirs. Never sent anywhere.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct UserOverride {
+    pub username: Option<String>,
+    pub global_name: Option<String>,
+    /// An https picture address.
+    pub avatar_url: Option<String>,
+    pub banner_url: Option<String>,
+    /// Show their own name rather than a server nickname or friend nickname.
+    pub disable_nicks: bool,
+}
+
+/// The overrides in force, by user. Each is leaked once when set (a few
+/// strings, changed only by hand) so the name getters can lend from it.
+static OVERRIDES: std::sync::RwLock<Option<std::collections::HashMap<Id, &'static UserOverride>>> = std::sync::RwLock::new(None);
+
+/// Replace the overrides in force (an override that didn't change is kept).
+pub fn set_user_overrides(list: std::collections::HashMap<Id, UserOverride>) {
+    let Ok(mut map) = OVERRIDES.write() else { return };
+    let old = map.take().unwrap_or_default();
+    let new = list
+        .into_iter()
+        .map(|(id, o)| match old.get(&id) {
+            Some(kept) if **kept == o => (id, *kept),
+            _ => (id, &*Box::leak(Box::new(o))),
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    *map = (!new.is_empty()).then_some(new);
+}
+
+/// Your override for `user`, if you made one.
+pub fn user_override(user: Id) -> Option<&'static UserOverride> {
+    OVERRIDES.read().ok()?.as_ref()?.get(&user).copied()
+}
+
 impl User {
+    /// The banner picture you chose for them (EditUsers), if any.
+    pub fn banner_override(&self) -> Option<String> {
+        user_override(self.id)?.banner_url.clone()
+    }
+
     /// Animated avatar (`a_` hash) as a GIF, else the normal one.
     pub fn avatar_animated(&self, size: u32) -> String {
+        if let Some(url) = user_override(self.id).and_then(|o| o.avatar_url.clone()) {
+            return url;
+        }
         match self.avatar.as_deref() {
             Some(h) if h.starts_with("a_") => format!("https://cdn.discordapp.com/avatars/{}/{h}.gif?size={size}", self.id),
             _ => self.avatar_or_default(size),
@@ -982,6 +1039,13 @@ pub struct Guild {
     /// Everyone in the server (`member_count` on READY and GUILD_CREATE
     /// guilds); None until Discord says.
     pub member_count: Option<u64>,
+    /// 0 (none) to 4 (highest); None until Discord says.
+    pub verification_level: Option<u8>,
+    /// The server's discord.gg link, if it has one.
+    pub vanity_url_code: Option<String>,
+    pub preferred_locale: Option<String>,
+    /// When you joined (ISO 8601).
+    pub joined_at: Option<String>,
 }
 
 /// A server's own tag: the letters and the badge image hash.
@@ -993,7 +1057,7 @@ pub struct GuildTag {
 }
 
 impl Guild {
-    /// Take the banner / boost fields from a guild object, READY's
+    /// Take the banner, boost and other detail fields from a guild object, READY's
     /// `properties` or GUILD_UPDATE (only the keys that are present).
     pub fn apply_extras(&mut self, v: &Value) {
         if v.get("banner").is_some() {
@@ -1016,6 +1080,15 @@ impl Guild {
         }
         if v.get("profile").is_some() {
             self.profile = Option::<GuildTag>::deserialize(&v["profile"]).ok().flatten();
+        }
+        if let Some(n) = v["verification_level"].as_u64() {
+            self.verification_level = Some(n as u8);
+        }
+        if v.get("vanity_url_code").is_some() {
+            self.vanity_url_code = v["vanity_url_code"].as_str().map(String::from);
+        }
+        if let Some(l) = v["preferred_locale"].as_str() {
+            self.preferred_locale = Some(l.to_string());
         }
     }
 
@@ -1195,6 +1268,8 @@ pub struct PartialMember {
     pub nick: Option<String>,
     pub roles: Vec<Id>,
     pub display_name_styles: Option<DisplayNameStyle>,
+    /// When their timeout ends (ISO 8601), if they're timed out.
+    pub communication_disabled_until: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1432,9 +1507,51 @@ impl ReactionEmoji {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Reaction {
+    /// Everyone's, super reactions included.
     pub count: u32,
     pub me: bool,
     pub emoji: ReactionEmoji,
+    /// Super (burst) reactions: whether one is yours, how many, and the
+    /// emoji's colours Discord picked for them (`#rrggbb`).
+    pub me_burst: bool,
+    pub burst_count: u32,
+    pub burst_colors: Vec<String>,
+    pub count_details: ReactionCounts,
+}
+
+/// How a reaction's count splits between super and normal reactions.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ReactionCounts {
+    pub burst: u32,
+    pub normal: u32,
+}
+
+impl Reaction {
+    /// Its super reactions.
+    pub fn bursts(&self) -> u32 {
+        self.count_details.burst.max(self.burst_count)
+    }
+
+    /// Its normal reactions (all of `count` when Discord didn't split it).
+    pub fn normals(&self) -> u32 {
+        let d = self.count_details;
+        if d.burst == 0 && d.normal == 0 { self.count.saturating_sub(self.burst_count) } else { d.normal }
+    }
+
+    /// Sets how many of each there are, `count` with them.
+    pub fn set_counts(&mut self, normal: u32, burst: u32) {
+        self.count_details = ReactionCounts { burst, normal };
+        self.burst_count = burst;
+        self.count = normal + burst;
+    }
+
+    /// The colour of its super reactions, from `burst_colors`.
+    pub fn burst_rgb(&self) -> Option<[u8; 3]> {
+        let hex = self.burst_colors.first()?.trim_start_matches('#');
+        let n = u32::from_str_radix(hex.get(..6)?, 16).ok()?;
+        Some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1660,6 +1777,9 @@ impl Message {
 
 impl Message {
     pub fn display_name(&self) -> &str {
+        if user_override(self.author.id).is_some_and(|o| o.disable_nicks) {
+            return self.author.display_name();
+        }
         self.member
             .as_ref()
             .and_then(|m| m.nick.as_deref())
@@ -1777,11 +1897,25 @@ pub struct OutgoingMessage {
     pub message_reference: Option<MessageReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_mentions: Option<AllowedMentions>,
+    /// Stickers sent with it (Rencord's StickerPaste), at most three.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sticker_ids: Vec<String>,
     #[serde(skip)]
     pub uploads: Vec<Upload>,
     /// The answer to a captcha Discord demanded for this message, solved by the person.
     #[serde(skip)]
     pub captcha: Option<CaptchaAnswer>,
+    /// A voice message (flag 1 << 13): its one file's length and waveform.
+    #[serde(skip)]
+    pub voice: Option<VoiceMeta>,
+}
+
+/// What Discord shows for a voice message: its length in seconds and its
+/// waveform (up to 256 bytes of loudness, base64).
+#[derive(Clone, Debug, Default)]
+pub struct VoiceMeta {
+    pub duration_secs: f64,
+    pub waveform: String,
 }
 
 /// A solved captcha, sent back with the request that Discord challenged.

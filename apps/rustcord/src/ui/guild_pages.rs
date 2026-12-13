@@ -2594,7 +2594,7 @@ impl RustCord {
 }
 
 /// 1024 → "1,024".
-fn group_digits(n: u64) -> String {
+pub(super) fn group_digits(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {

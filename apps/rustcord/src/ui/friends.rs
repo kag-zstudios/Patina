@@ -198,6 +198,9 @@ struct Row {
     kind: u8,
     user: User,
     name: String,
+    /// When the request was sent, for SortFriendRequests.
+    since: Option<String>,
+    show_date: bool,
 }
 
 /// Active Now: friends hanging out in a voice channel.
@@ -249,6 +252,14 @@ impl RustCord {
     pub fn friends_ui(&mut self, ui: &mut Ui) {
         let t = self.theme.clone();
         let pending = self.pending_friend_badge() as usize;
+        let implicit = self.rencord.enabled(rencord::plugins::implicit_relationships::ID).map(|e| e.settings.bool(rencord::plugins::implicit_relationships::SORT_BY_AFFINITY));
+        if implicit.is_none() && self.friends_tab == FriendsTab::Implicit {
+            self.friends_tab = FriendsTab::Online;
+        }
+        if implicit.is_some() && self.friends_tab == FriendsTab::Implicit {
+            // The list the web client asks for too (for its invite modal).
+            self.api_get_once(super::invite::AFFINITIES, "/users/@me/affinities/v2/users");
+        }
         let mut action = None;
         TopBottomPanel::top("friends_header")
             .exact_height(48.0)
@@ -263,7 +274,8 @@ impl RustCord {
                     let (dot, _) = ui.allocate_exact_size(vec2(12.0, 32.0), Sense::hover());
                     ui.painter().circle_filled(dot.center(), 2.0, t.interactive_muted);
                     ui.spacing_mut().item_spacing.x = 16.0;
-                    for (tab, label, badge) in [(FriendsTab::Online, "Online", 0), (FriendsTab::All, "All", 0), (FriendsTab::Pending, "Pending", pending)] {
+                    let tabs = [(FriendsTab::Online, "Online", 0), (FriendsTab::All, "All", 0), (FriendsTab::Pending, "Pending", pending), (FriendsTab::Implicit, "Implicit", 0)];
+                    for (tab, label, badge) in tabs.into_iter().filter(|(tab, ..)| *tab != FriendsTab::Implicit || implicit.is_some()) {
                         let kind = if self.friends_tab == tab { Pill::Selected } else { Pill::Normal };
                         if pill(ui, &t, label, kind, badge).clicked() {
                             action = Some(FriendAction::Tab(tab));
@@ -299,6 +311,9 @@ impl RustCord {
 
         let tab = self.friends_tab;
         let query = self.friends_search.trim().to_lowercase();
+        let sort_requests = self.rencord.enabled(rencord::plugins::sort_friend_requests::ID);
+        let show_dates = sort_requests.is_some_and(|e| e.settings.bool(rencord::plugins::sort_friend_requests::SHOW_DATES));
+        let sort_requests = sort_requests.is_some() && tab == FriendsTab::Pending;
         let mut rows: Vec<Row> = self
             .store
             .relationships
@@ -308,15 +323,38 @@ impl RustCord {
                 FriendsTab::All => r.kind == 1,
                 FriendsTab::Pending => r.kind == 3 || r.kind == 4,
                 FriendsTab::Blocked | FriendsTab::AddFriend => r.kind == 2,
+                FriendsTab::Implicit => false,
             })
             .map(|r| {
                 let user = self.store.users.get(&r.id).cloned().or_else(|| r.user.clone()).unwrap_or_default();
-                Row { id: r.id, kind: r.kind, name: self.friend_name(r.id), user }
+                let since = if sort_requests { r.since.clone() } else { None };
+                Row { id: r.id, kind: r.kind, name: self.friend_name(r.id), user, since, show_date: show_dates }
             })
             .filter(|r| query.is_empty() || r.name.to_lowercase().contains(&query) || r.user.username.to_lowercase().contains(&query))
             .collect();
+        // Rencord's ImplicitRelationships: people Discord reckons you talk to
+        // (its user affinities) who aren't on your friend list.
+        let mut affinity = std::collections::HashMap::new();
+        if tab == FriendsTab::Implicit {
+            affinity = self.affinities();
+            let me = self.store.me_id();
+            rows.extend(
+                affinity
+                    .keys()
+                    .filter(|id| Some(**id) != me && !self.store.relationships.contains_key(id))
+                    .filter_map(|id| Some(Row { id: *id, kind: rencord::plugins::implicit_relationships::KIND, name: self.friend_name(*id), user: self.store.users.get(id)?.clone(), since: None, show_date: false }))
+                    .filter(|r| !r.user.bot && (query.is_empty() || r.name.to_lowercase().contains(&query) || r.user.username.to_lowercase().contains(&query))),
+            );
+        }
         // Received before sent, then by name.
         rows.sort_by_cached_key(|r| (r.kind == 4, r.name.to_lowercase()));
+        if implicit == Some(true) && tab == FriendsTab::Implicit {
+            rows.sort_by(|a, b| affinity.get(&b.id).unwrap_or(&0.0).total_cmp(affinity.get(&a.id).unwrap_or(&0.0)));
+        }
+        if sort_requests {
+            use rencord::plugins::sort_friend_requests::newest_first;
+            rows.sort_by(|a, b| (a.kind == 4).cmp(&(b.kind == 4)).then_with(|| newest_first(a.since.as_deref(), b.since.as_deref())));
+        }
         // Dev aid: RUSTCORD_DUMP_FRIENDS=1 logs each row's text once (for
         // comparing with the web client).
         static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -386,6 +424,7 @@ impl RustCord {
                     FriendsTab::Online => crate::i18n::trf("Online — {n}", &[("n", &n)]),
                     FriendsTab::All => crate::i18n::trf("All friends — {n}", &[("n", &n)]),
                     FriendsTab::Pending => crate::i18n::trf("Received — {n}", &[("n", &n)]),
+                    FriendsTab::Implicit => crate::i18n::trf("Implicit — {n}", &[("n", &n)]),
                     _ => crate::i18n::trf("Blocked — {n}", &[("n", &n)]),
                 };
                 let section = |ui: &mut Ui, text: String| {
@@ -486,7 +525,11 @@ impl RustCord {
                 self.row_sub(row.id, &status).paint(ui, &painter, sub_pos, t.text_muted);
             }
             _ => {
-                painter.text(sub_pos, Align2::LEFT_CENTER, &row.user.username, FontId::proportional(14.0), t.text_muted);
+                let r = painter.text(sub_pos, Align2::LEFT_CENTER, &row.user.username, FontId::proportional(14.0), t.text_muted);
+                if let Some(since) = row.since.as_deref().filter(|_| row.show_date) {
+                    let date = crate::dates::cached_iso(since, crate::dates::Shown::Format(crate::dates::Format::DateTime));
+                    painter.text(pos2(r.right() + 6.0, sub_pos.y), Align2::LEFT_CENTER, &*date, FontId::proportional(12.0), t.text_muted);
+                }
             }
         }
 
@@ -525,6 +568,11 @@ impl RustCord {
             4 => {
                 if round_button(ui, t, center(0.0), id(0), Some(icon::CLOSE), crate::i18n::tr("Cancel"), Some(t.danger), hovered).clicked() {
                     action = Some(FriendAction::Remove(row.id));
+                }
+            }
+            rencord::plugins::implicit_relationships::KIND => {
+                if round_button(ui, t, center(0.0), id(0), Some(icon::CHAT), "Message", None, hovered).clicked() {
+                    action = Some(FriendAction::Message(row.id));
                 }
             }
             _ => {
@@ -584,6 +632,7 @@ impl RustCord {
         let t = self.theme.clone();
         let name = self.friend_name(user);
         let nickname_row = self.friend_nickname_row(user);
+        let copy_url = self.rencord.enabled(rencord::plugins::copy_user_urls::ID).is_some();
         // 0 profile, 1 message, 2 remove (asks), 3 confirmed remove, 4 cancel, 5 copy id, 6 friend nickname
         let mut pick: Option<u8> = None;
         let area = egui::Area::new(egui::Id::new("friend_menu"))
@@ -639,6 +688,9 @@ impl RustCord {
                         if let Some(label) = nickname_row {
                             row(ui, icon::EDIT, label, false, 6);
                         }
+                        if copy_url {
+                            row(ui, icon::LINK, "Copy User URL", false, 7);
+                        }
                         row(ui, icon::ID, "Copy User ID", false, 5);
                         ui.add_space(4.0);
                         let y = ui.cursor().top();
@@ -672,6 +724,10 @@ impl RustCord {
             Some(5) => {
                 self.friend_menu = None;
                 ctx.copy_text(user.to_string());
+            }
+            Some(7) => {
+                self.friend_menu = None;
+                ctx.copy_text(rencord::plugins::copy_user_urls::user_url(user.0));
             }
             Some(6) => {
                 self.friend_menu = None;

@@ -18,6 +18,25 @@ fn rgb(c: u32) -> Color32 {
 }
 
 impl RustCord {
+    /// UserVoiceShow: the voice channel `user` is in, and the indicator's
+    /// tooltip, when the plugin shows it at `setting`.
+    pub(super) fn voice_indicator(&self, user: Id, setting: &str) -> Option<(Id, String)> {
+        self.rencord.enabled(rencord::plugins::user_voice_show::ID).filter(|e| e.settings.bool(setting))?;
+        let ch = self.store.voice_channel_of(user)?;
+        let server = self.store.channels.get(&ch).and_then(|c| c.guild_id).and_then(|g| self.store.guilds.get(&g)).map(|g| g.guild.name.as_str());
+        Some((ch, rencord::plugins::user_voice_show::tooltip(&self.store.channel_name(ch), server)))
+    }
+
+    /// ShowHiddenThings: a timeout's tooltip while it lasts, when the plugin
+    /// shows timeouts.
+    pub(super) fn timeout_tip(&self, until: i64) -> Option<String> {
+        self.rencord.enabled(rencord::plugins::show_hidden_things::ID).filter(|e| e.settings.bool("showTimeouts"))?;
+        (until > chrono::Utc::now().timestamp()).then(|| {
+            let when = crate::dates::cached(until, crate::dates::Shown::Format(crate::dates::Format::LongDateTime)).to_string();
+            crate::i18n::trf("Timed out until {when}", &[("when", &when)])
+        })
+    }
+
     pub fn member_list_ui(&mut self, ui: &mut Ui) {
         let t = self.theme.clone();
         let Some(ch) = self.current_channel.map(|c| self.store.member_list_channel(c)) else { return };
@@ -49,7 +68,14 @@ impl RustCord {
             .enabled("PlatformIndicators")
             .filter(|e| e.settings.bool("list"))
             .map(|e| e.settings.bool("colorMobileIndicator"));
-        let crowned = self.store.crowned_owner(gid);
+        let role_headers = self.rencord.enabled(rencord::plugins::role_color_everywhere::ID).is_some_and(|e| {
+            rencord::plugins::role_color_everywhere::shows(&e.settings, rencord::plugins::role_color_everywhere::Place::MemberList)
+        });
+        let crowned = if self.rencord.enabled(rencord::plugins::force_owner_crown::ID).is_some() {
+            self.store.guilds.get(&gid).and_then(|g| g.guild.owner_id)
+        } else {
+            self.store.crowned_owner(gid)
+        };
         let mut open: Option<(User, egui::Pos2)> = None;
         // Right-click: the member menu (moderation.rs).
         let mut menu: Option<(User, egui::Pos2)> = None;
@@ -100,10 +126,16 @@ impl RustCord {
                         ui.add_space(20.0);
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
                         let p = ui.painter_at(r.with_max_x(r.right() - 8.0));
-                        p.text(pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, format!("{} — {}", role_name(id), count), crate::style::medium(14.0), t.channel_default);
+                        let color = id
+                            .parse()
+                            .ok()
+                            .filter(|_| role_headers)
+                            .and_then(|r| self.store.role_color(Some(gid), &[discord::model::Id(r)]))
+                            .map_or(t.channel_default, |c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+                        p.text(pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, format!("{} — {}", role_name(id), count), crate::style::medium(14.0), color);
                         ui.add_space(4.0);
                     }
-                    Some(ListItem::Member { user, nick, roles: member_roles, presence, boosting_since, .. }) => {
+                    Some(ListItem::Member { user, nick, roles: member_roles, presence, boosting_since, timeout_until, .. }) => {
                         let styled = self.user_in(user, Some(gid));
                         let user: &discord::model::User = &styled;
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), super::dense(44.0)), Sense::click());
@@ -117,6 +149,17 @@ impl RustCord {
                         if resp.hovered() {
                             ui.painter().rect_filled(inner, 6.0, t.bg_hover);
                             self.profiles_wanted.borrow_mut().push((user.id, Some(gid)));
+                            // Discord's card waits a moment beside the row, and
+                            // asks for it through the context's memory.
+                            let now = ui.input(|i| i.time);
+                            let key = egui::Id::new(("member_hover", user.id.0));
+                            let start = ui.ctx().data(|d| d.get_temp::<f64>(key)).unwrap_or(now);
+                            ui.ctx().data_mut(|d| d.insert_temp(key, start));
+                            if now - start > 0.5 && ui.ctx().data(|d| d.get_temp::<(Id, Id, egui::Pos2)>(Self::member_open_id())).is_none() {
+                                ui.ctx().data_mut(|d| d.insert_temp(Self::member_open_id(), (gid, user.id, rect.right_top() + vec2(8.0, 0.0))));
+                            }
+                        } else {
+                            ui.ctx().data_mut(|d| d.remove::<f64>(egui::Id::new(("member_hover", user.id.0))));
                         }
                         // Discord: an offline member's whole row (avatar, name, tags)
                         // is drawn at 30 % opacity, back to full while hovered.
@@ -139,7 +182,11 @@ impl RustCord {
                         let font = super::name_font(user, crate::style::medium(16.0));
                         let has_role_color = self.store.role_color(Some(gid), member_roles).is_some();
                         let style_color = super::name_style_colors(user).and_then(|c| c.first().copied()).map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
-                        let color = if has_role_color { name_color(member_roles) } else { style_color.unwrap_or_else(|| name_color(member_roles)) };
+                        let mut color = if has_role_color { name_color(member_roles) } else { style_color.unwrap_or_else(|| name_color(member_roles)) };
+                        if let Some(p) = self.rencord.enabled(rencord::plugins::irc_colors::ID).filter(|p| rencord::plugins::irc_colors::applies(&p.settings, has_role_color, false, true)) {
+                            let [r, g, b] = rencord::plugins::irc_colors::colour(user.id.0, p.settings.number("lightness"));
+                            color = Color32::from_rgb(r, g, b);
+                        }
                         let y = if sub.is_some() { inner.center().y - 8.0 } else { inner.center().y };
                         let galley = painter.layout_no_wrap(name, font, color);
                         let name_w = galley.size().x;
@@ -174,8 +221,25 @@ impl RustCord {
                             }
                             x = gem.right();
                         }
+                        if let Some((_, tip)) = self.voice_indicator(user.id, "showInMemberList") {
+                            let speaker = Rect::from_min_size(pos2(x + 4.0, y - 7.0), vec2(14.0, 14.0));
+                            painter.text(speaker.center(), Align2::CENTER_CENTER, icon::VOICE, icon_font(14.0), t.text_muted);
+                            if ui.rect_contains_pointer(speaker) {
+                                resp.clone().on_hover_text(tip);
+                            }
+                            x = speaker.right();
+                        }
+                        if let Some(tip) = timeout_until.and_then(|until| self.timeout_tip(until)) {
+                            let mark = Rect::from_min_size(pos2(x + 4.0, y - 7.0), vec2(14.0, 14.0));
+                            painter.text(mark.center(), Align2::CENTER_CENTER, icon::SHIELD, icon_font(14.0), t.danger);
+                            if ui.rect_contains_pointer(mark) {
+                                resp.clone().on_hover_text(tip);
+                            }
+                            x = mark.right();
+                        }
                         if let Some(color_by_status) = platform_cfg {
-                            super::paint_platform_indicators(ui, &painter, x + 5.0, y, &presence.client_status, color_by_status, t.text_muted, &resp);
+                            let cs = if Some(user.id) == self.store.me_id() { &self.store.my_client_status } else { &presence.client_status };
+                            super::paint_platform_indicators(ui, &painter, x + 5.0, y, cs, color_by_status, t.text_muted, &resp);
                         }
                         if let Some(sub) = &sub {
                             sub.paint(ui, &painter, pos2(av.right() + 12.0, inner.center().y + 9.0), t.text_muted);
@@ -395,11 +459,101 @@ impl RustCord {
         }
     }
 
+    /// Discord's card beside a member row: their banner, picture and name,
+    /// the servers you share, and their roles' colours.
+    pub fn member_popover_ui(&mut self, ctx: &egui::Context) {
+        if let Some((guild, user_id, pos)) = ctx.data(|d| d.get_temp::<(Id, Id, egui::Pos2)>(Self::member_open_id())) {
+            ctx.data_mut(|d| d.remove::<(Id, Id, egui::Pos2)>(Self::member_open_id()));
+            self.member_popover = Some((guild, user_id, pos, ctx.cumulative_pass_nr()));
+        }
+        let Some((guild, user_id, pos, opened)) = self.member_popover else { return };
+        let t = self.theme.clone();
+        let Some(user) = self.store.users.get(&user_id).cloned() else {
+            self.member_popover = None;
+            return;
+        };
+        let mutual = self
+            .store
+            .members
+            .keys()
+            .filter(|(g, u)| u == &user_id && self.store.guilds.contains_key(g))
+            .map(|(g, _)| *g)
+            .collect::<Vec<Id>>();
+        let area = egui::Area::new(egui::Id::new("member_popover"))
+            .order(Order::Foreground)
+            .fixed_pos(pos)
+            .constrain(true)
+            .show(ctx, |ui| {
+                Frame::none()
+                    .fill(t.bg_floating)
+                    .rounding(8.0)
+                    .stroke(Stroke::new(1.0_f32, t.bg_hover))
+                    .shadow(egui::epaint::Shadow { offset: vec2(0.0, 6.0), blur: 18.0, spread: 0.0, color: Color32::from_black_alpha(120) })
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_width(292.0);
+                        if let Some(hash) = user.banner.as_deref() {
+                            let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+                            let url = format!("https://cdn.discordapp.com/banners/{}/{}.{}?size=600", user.id.0, hash, ext);
+                            let (r, _) = ui.allocate_exact_size(vec2(276.0, 100.0), Sense::hover());
+                            egui::Image::new(&url).fit_to_exact_size(r.size()).rounding(8.0).paint_at(ui, r);
+                            ui.add_space(8.0);
+                        }
+                        ui.horizontal(|ui| {
+                            let av = Rect::from_min_size(ui.cursor().min, vec2(40.0, 40.0));
+                            paint_avatar(ui, av, Some(super::avatar_uri(&user, 64, false)), &user.display_name().to_string());
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.label(bold(user.display_name()).size(16.0).color(t.header_primary));
+                                ui.label(RichText::new(format!("@{}", user.username)).size(13.0).color(t.text_muted));
+                            });
+                        });
+                        ui.add_space(6.0);
+                        if !mutual.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    mutual.len(),
+                                    crate::i18n::tr(if mutual.len() == 1 { "Mutual Server" } else { "Mutual Servers" })
+                                ))
+                                .size(13.0)
+                                .color(t.text_muted),
+                            );
+                        }
+                        let roles = self.store.members.get(&(guild, user_id)).map(|m| m.roles.clone()).unwrap_or_default();
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                            for rid in roles.iter().take(4) {
+                                if let Some(role) = self.store.guilds.get(&guild).and_then(|gs| gs.guild.roles.iter().find(|r| r.id == *rid)) {
+                                    let c = Color32::from_rgb((role.color >> 16) as u8, (role.color >> 8) as u8, role.color as u8);
+                                    let c = if c == Color32::from_rgb(0, 0, 0) { t.text_muted } else { c };
+                                    ui.label(RichText::new(&role.name).size(12.0).color(c));
+                                }
+                            }
+                        });
+                    });
+            });
+        let clicked_away = area.response.clicked_elsewhere() && ctx.cumulative_pass_nr() > opened + 1;
+        if clicked_away || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.member_popover = None;
+        }
+    }
+
+    /// Where the member list's rows ask for a member's card, until the
+    /// popover takes it up.
+    fn member_open_id() -> egui::Id {
+        egui::Id::new("member_open")
+    }
+
     /// Pinned messages popout under the header's pin button, and the
     /// "pin / unpin this?" question on top of everything.
     pub fn pins_popout(&mut self, ctx: &egui::Context) {
         self.pins_list_ui(ctx);
         self.pin_confirm_ui(ctx);
+        self.view_raw_ui(ctx);
+        self.friend_invites_ui(ctx);
+        self.edit_user_ui(ctx);
     }
 
     /// Open the pins popout for `ch` under the header's pin button (the
@@ -570,10 +724,10 @@ impl RustCord {
                         });
                         // The chat's 22 px header line.
                         ui.add_space(-2.0);
-                        if !m.content.is_empty() && !super::chat::link_only_media(m) {
+                        if !m.content.is_empty() && (!super::chat::link_only_media(m) || self.rencord.enabled(rencord::plugins::image_link::ID).is_some()) {
                             self.render_markdown_sized(ui, m, &m.content, 16.0, t.text_normal, actions);
                         }
-                        self.attachments_ui(ui, &m.attachments, actions);
+                        self.attachments_ui(ui, m.channel_id, &m.attachments, actions);
                         self.embeds_ui(ui, m, actions);
                     });
                 });
@@ -627,7 +781,21 @@ impl RustCord {
             Some(c) if c.guild_id.is_some() => format!("#{}", Store::channel_label(c)),
             _ => crate::i18n::tr("this conversation").into(),
         };
-        let (title, subtitle, ok_label, ok_fill) = if pc.delete {
+        let (title, subtitle, ok_label, ok_fill) = if pc.emoji.is_some() {
+            (
+                crate::i18n::tr("Remove Reactions"),
+                crate::i18n::tr("Are you sure you want to remove all of the reactions for this emoji from this message?").to_string(),
+                crate::i18n::tr("Remove Reactions"),
+                Color32::from_rgb(210, 45, 57),
+            )
+        } else if pc.reactions {
+            (
+                crate::i18n::tr("Remove All Reactions"),
+                crate::i18n::tr("Are you sure you want to remove all reactions from this message?").to_string(),
+                crate::i18n::tr("Remove All Reactions"),
+                Color32::from_rgb(210, 45, 57),
+            )
+        } else if pc.delete {
             ("Delete Message", "Are you sure you want to delete this message?".to_string(), "Delete", Color32::from_rgb(210, 45, 57))
         } else if pc.pin {
             (
@@ -722,7 +890,11 @@ impl RustCord {
         }
         if confirm {
             ctx.memory_mut(|mem| mem.surrender_focus(ok_id));
-            if pc.delete {
+            if let Some(emoji) = pc.emoji.clone() {
+                self.remove_emoji_reactions(m.channel_id, m.id, &emoji);
+            } else if pc.reactions {
+                self.remove_all_reactions(m.channel_id, m.id);
+            } else if pc.delete {
                 self.delete_message(m.channel_id, m.id);
             } else {
                 self.set_pinned(m.channel_id, m.id, pc.pin);
@@ -1002,6 +1174,14 @@ impl RustCord {
                                 .unwrap_or_default();
                             ui.label(bold(channel).size(12.0).color(t.channel_default));
                             let r = self.message_card(ui, m, &mut actions);
+                            // Rencord's FullSearchContext: the message's own menu.
+                            if ui.rect_contains_pointer(r.rect)
+                                && ui.input(|i| i.pointer.secondary_clicked())
+                                && self.rencord.enabled(rencord::plugins::full_search_context::ID).is_some()
+                            {
+                                let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or(r.rect.center());
+                                actions.push(super::chat::UiAction::OpenContext { channel: m.channel_id, msg: m.id, pos });
+                            }
                             if jump_pill(ui, &t, r.rect, ("search_hit", m.id.0)) {
                                 goto = Some((m.channel_id, m.id));
                             }

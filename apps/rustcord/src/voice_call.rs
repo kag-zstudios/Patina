@@ -739,6 +739,24 @@ impl RustCord {
     }
 
     /// Discord's voice cue for `cue`, if sounds are on.
+    /// Rencord's VcNarrator: someone joining or leaving your call, said aloud.
+    fn narrate(&mut self, e: &voice::VoiceEvent) {
+        use rencord::plugins::vc_narrator::{self, Change};
+        let Some(plugin) = self.rencord.enabled(vc_narrator::ID) else { return };
+        let (user, change) = match *e {
+            voice::VoiceEvent::UserJoined(user) => (Id(user), Change::Joined),
+            voice::VoiceEvent::UserLeft(user) => (Id(user), Change::Left),
+            _ => return,
+        };
+        let Some(channel) = self.voice.as_ref().map(|v| v.channel) else { return };
+        let guild = self.store.channels.get(&channel).and_then(|c| c.guild_id);
+        let Some(who) = self.store.users.get(&user).map(|u| self.store.name_in(guild, Some(channel), u)) else { return };
+        let place = self.store.channels.get(&channel).map(|c| self.store.label(c)).unwrap_or_default();
+        if let Some(text) = vc_narrator::announcement(&plugin.settings, change, &who, &place) {
+            self.speak_text(text);
+        }
+    }
+
     pub fn voice_cue(&mut self, cue: crate::audio::Cue) {
         if self.voice_ui.prefs.sounds && self.prefs.sounds_allowed() && !self.prefs.muted_cues.iter().any(|c| c == cue.name()) {
             self.audio.cue(cue, self.cue_volume());
@@ -761,6 +779,10 @@ impl RustCord {
         let ringing: Vec<Id> = d["ringing"].as_array().into_iter().flatten().filter_map(Id::from_value).collect();
         let me = self.store.me_id();
         log::info!("call: {name} in {channel}, ringing {} ({})", ringing.len(), if me.is_some_and(|m| ringing.contains(&m)) { "including you" } else { "not you" });
+        let rang_before = self.calls.get(&channel).is_some_and(|c| me.is_some_and(|m| c.ringing.contains(&m)));
+        if !rang_before && me.is_some_and(|m| ringing.contains(&m)) {
+            self.xsoverlay_call(channel);
+        }
         self.calls.insert(channel, DmCall { ringing });
     }
 
@@ -942,6 +964,16 @@ impl RustCord {
         let ring = ring.filter(|_| crate::diagnostics::dev_var_os("RUSTCORD_DEV_CALL").is_none());
         // Notifications → Sounds: Incoming Ring, and the switch for all sounds.
         let ring = ring.filter(|c| self.prefs.sounds_allowed() && (*c != crate::audio::Cue::Ringing || self.prefs.sound_ring) && !self.prefs.muted_cues.iter().any(|m| m == c.name()));
+        // SecretRingToneEnabler: its ringtones are fetched once, the first
+        // time it's on, and the ring picks from them while it stays on.
+        let secret = self.rencord.enabled(rencord::plugins::secret_ring_tone_enabler::ID).map(|e| rencord::plugins::secret_ring_tone_enabler::rings(&e.settings)).unwrap_or_default();
+        if !secret.is_empty() && !self.audio.secret_rings_asked {
+            self.audio.secret_rings_asked = true;
+            for url in self.audio.load_secret_rings() {
+                self.backend.send(Command::FetchBytes(url.to_owned()));
+            }
+        }
+        self.audio.secret_rings = secret;
         self.audio.set_ring(ring, self.cue_volume());
     }
 
@@ -976,6 +1008,15 @@ impl RustCord {
         let share = self.discord_setting("show_current_game", true);
         let mut now: Vec<(String, serde_json::Value)> = if share { self.rpc_activities.values().rev().take(MAX_GAMES).cloned().collect() } else { Vec::new() };
         now.reverse();
+        // CustomRPC: your own Rich Presence, after the games' (it still follows
+        // "Share your detected activities", as Vencord's does through Discord's).
+        if let Some(e) = self.rencord.enabled(rencord::plugins::custom_rpc::ID).filter(|_| share) {
+            static SINCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let now_ms = crate::app::now_ms();
+            if let Some(custom) = rencord::plugins::custom_rpc::activity(&e.settings, now_ms, *SINCE.get_or_init(|| now_ms)) {
+                now.push(custom);
+            }
+        }
         if self.rpc_sent.as_ref() == Some(&now) {
             self.rpc_due = None;
             return;
@@ -1008,9 +1049,16 @@ impl RustCord {
         }
     }
 
+    /// The top of the "User Volume" and "Stream Volume" sliders, in percent
+    /// (past Discord's 200 with Rencord's VolumeBooster).
+    pub fn max_volume(&self) -> f32 {
+        use rencord::plugins::volume_booster;
+        self.rencord.enabled(volume_booster::ID).map_or(volume_booster::NORMAL_MAX, |e| volume_booster::max_percent(&e.settings))
+    }
+
     /// Set someone's "User Volume" (percent); applied to the call at once, saved on `save`.
     pub fn set_user_volume(&mut self, user: Id, percent: f32, save: bool) {
-        let percent = percent.clamp(0.0, 200.0);
+        let percent = percent.clamp(0.0, self.max_volume());
         if (percent - 100.0).abs() < 0.5 {
             self.voice_ui.prefs.user_volumes.remove(&user.0);
         } else {
@@ -1564,6 +1612,7 @@ impl RustCord {
                 let people = self.store.voice.get(&v.channel).map_or(0, Vec::len);
                 if people <= 25 {
                     self.voice_cue(if matches!(e, voice::VoiceEvent::UserJoined(_)) { crate::audio::Cue::UserJoin } else { crate::audio::Cue::UserLeave });
+                    self.narrate(&e);
                 }
             }
             voice::VoiceEvent::UserJoined(_) | voice::VoiceEvent::UserLeft(_) => {}

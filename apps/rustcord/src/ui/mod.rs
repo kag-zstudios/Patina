@@ -11,6 +11,8 @@ pub mod reactions;
 mod expression;
 pub mod forum;
 mod friends;
+mod hidden_channel;
+mod image_crop;
 pub mod friend_nickname;
 pub mod follow;
 pub mod voice_status;
@@ -18,12 +20,14 @@ pub mod guild_pages;
 pub mod boosts;
 pub mod interactions;
 mod login;
+mod permissions_viewer;
 mod members;
 mod mentions;
 pub mod search;
 pub mod select;
 pub mod motion;
 pub mod message_motion;
+pub mod super_reactions;
 pub mod press;
 mod popups;
 pub mod process_viewer;
@@ -33,7 +37,10 @@ pub mod profile_editor;
 pub use settings::mic_meter;
 mod profile_effect;
 mod profile_theme;
+mod review_db;
+mod decor;
 mod server;
+mod server_info;
 mod server_settings;
 pub mod tag_badges;
 pub mod tag_adopt;
@@ -68,6 +75,11 @@ pub mod app_directory;
 pub mod discover;
 pub mod voice_notice;
 pub mod updates;
+pub mod plugin_assets;
+pub mod oneko;
+pub mod petpet;
+pub mod expression_manager;
+pub mod voice_messages;
 
 use crate::app::{RustCord, Screen};
 use crate::dates::{Format, Relative, Shown};
@@ -511,6 +523,13 @@ impl RustCord {
         self.threads_popout_ui(ctx);
         self.inbox_popout(ctx);
         self.context_menu_ui(ctx);
+        self.reminder_menu_ui(ctx);
+        self.reactions_menu_ui(ctx);
+        self.file_view_ui(ctx);
+        self.role_popover_ui(ctx);
+        self.member_popover_ui(ctx);
+        self.apps_menu_ui(ctx);
+        self.report_modal_ui(ctx);
         self.moderation_ui(ctx);
         self.guild_dialog_ui(ctx);
         self.profile_save_answers();
@@ -550,9 +569,11 @@ impl RustCord {
         self.badges_ui(ctx);
         self.fetch_wanted_badges();
         self.fetch_wanted_registry();
+        self.plugin_net_tick();
         self.media_viewer_ui(ctx);
         self.camera_confirm_ui(ctx);
         self.video_fullscreen_ui(ctx);
+        self.video_pip_ui(ctx);
         self.drop_overlay(ctx);
         self.handle_dropped_files(ctx);
     }
@@ -567,8 +588,12 @@ impl RustCord {
         if self.search.is_some() || self.compose.new_thread.as_ref().is_some_and(|d| Some(d.channel) == self.current_channel) || self.split_thread().is_some() {
             return;
         }
-        let in_guild_text = self.current_guild.is_some()
-            && self.current_channel.and_then(|c| self.store.channels.get(&c)).is_some_and(|c| channel_kind::is_text(c.kind));
+        // The member list shows in a server's text channels, threads (a forum
+        // post is one, and shows its parent forum's list), announcements, and
+        // forums themselves, whose main view lists its members too (#153's
+        // forum screenshots: Discord's has the list, RustCord's did not).
+        let in_guild_members = self.current_guild.is_some()
+            && self.current_channel.and_then(|c| self.store.channels.get(&c)).is_some_and(|c| channel_kind::is_text(c.kind) || channel_kind::is_forum(c.kind));
         let group = self.current_channel.filter(|c| self.store.channels.get(c).is_some_and(|c| c.kind == channel_kind::GROUP_DM));
         let ctx = ui.ctx().clone();
         // Opened from the header, the list slides in from the window's right
@@ -588,7 +613,7 @@ impl RustCord {
                         self.group_member_list_ui(ui, ch)
                     })
                 });
-        } else if in_guild_text && self.show_members {
+        } else if in_guild_members && self.show_members {
             SidePanel::right("member_list")
                 .exact_width(MEMBERS)
                 .resizable(false)
@@ -846,8 +871,17 @@ pub fn dense(h: f32) -> f32 {
         _ => h,
     }
 }
+/// Copies what drawing code without the app at hand needs from Rencord's
+/// plugins: on start and when plugins are switched.
+pub fn sync_plugin_flags(rencord: &rencord::Rencord) {
+    COLOR_SIGHTED.store(rencord.enabled(rencord::plugins::color_sighted::ID).is_some(), std::sync::atomic::Ordering::Relaxed);
+    ALWAYS_ANIMATE.store(rencord.enabled(rencord::plugins::always_animate::ID).is_some(), std::sync::atomic::Ordering::Relaxed);
+}
 /// Appearance → other people's profiles in their own colours.
 pub static PROFILE_THEMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Rencord's ColorSighted: status dots without their shapes (see
+/// [`sync_plugin_flags`]).
+pub static COLOR_SIGHTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Streamer Mode is hiding invite links.
 pub static HIDE_INVITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The "ALT" tag on pictures with a description.
@@ -1078,9 +1112,19 @@ fn theme_overlay_shapes(ctx: &egui::Context, rect: Rect, rounding: f32, overlay:
     Some(vec![egui::Shape::mesh(mesh), egui::Shape::rect_filled(rect, rounding, overlay)])
 }
 
+/// Rencord's AlwaysAnimate: avatars and decorations play without a hover.
+static ALWAYS_ANIMATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Read the plugin switches drawing code checks everywhere (at start and
+/// whenever a plugin is switched on or off).
 /// A user's avatar to draw: an animated one plays while `playing` (Discord
 /// plays them on hover, and always in profiles), still otherwise.
 pub fn avatar_uri(user: &discord::model::User, size: u32, playing: bool) -> String {
+    let playing = playing || ALWAYS_ANIMATE.load(std::sync::atomic::Ordering::Relaxed);
+    // (EditUsers: the picture you chose for them.)
+    if let Some(url) = discord::model::user_override(user.id).and_then(|o| o.avatar_url.clone()) {
+        return url;
+    }
     if playing && user.avatar.as_deref().is_some_and(|h| h.starts_with("a_")) {
         anim(&user.avatar_animated(size))
     } else {
@@ -1091,6 +1135,17 @@ pub fn avatar_uri(user: &discord::model::User, size: u32, playing: bool) -> Stri
 /// A user's avatar decoration (frame): Discord's animated PNG while `playing`
 /// (played by the animation player), the still otherwise or while it loads.
 pub fn decoration_uri(user: &discord::model::User, playing: bool) -> Option<String> {
+    let playing = playing || ALWAYS_ANIMATE.load(std::sync::atomic::Ordering::Relaxed);
+    // Rencord's Decor: theirs from Decor first, as Vencord's.
+    if let Some(asset) = crate::plugin_net::decor_asset(user.id) {
+        let still = rencord::plugins::decor::asset_url(&asset, false);
+        if playing && animating() && asset.starts_with("a_") {
+            if let Some(frame) = crate::video::frame_uri(&rencord::plugins::decor::asset_url(&asset, true), true) {
+                return Some(frame);
+            }
+        }
+        return Some(still);
+    }
     let d = user.avatar_decoration_data.as_ref().filter(|d| !d.asset.is_empty())?;
     let still = format!("https://cdn.discordapp.com/avatar-decoration-presets/{}.png?size=96&passthrough=false", d.asset);
     if playing && animating() && d.asset.starts_with("a_") {
@@ -1344,10 +1399,34 @@ pub fn note_media(ui: &Ui, resp: &egui::Response, image: &str, link: &str) {
     }
 }
 
-/// The message menu is opening: it gets the picture right-clicked just now, if any.
+/// CopyEmojiMarkdown: a right-click landed on this custom emoji (its markdown).
+const MENU_EMOJI_CLICK: &str = "menu_emoji_click";
+const MENU_EMOJI: &str = "menu_emoji";
+
+/// A right-click landed on a custom emoji: remember its markdown for the
+/// message menu (CopyEmojiMarkdown).
+pub fn note_menu_emoji(ui: &Ui, resp: &egui::Response, markdown: impl FnOnce() -> String) {
+    if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(resp.rect) {
+        let frame = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(MENU_EMOJI_CLICK), (markdown(), frame)));
+    }
+}
+
+/// The open message menu's right-clicked custom emoji, as markdown.
+pub fn menu_emoji(ctx: &egui::Context) -> Option<String> {
+    ctx.data(|d| d.get_temp(egui::Id::new(MENU_EMOJI)))
+}
+
+/// The message menu is opening: it gets the picture (and custom emoji)
+/// right-clicked just now, if any.
 pub fn claim_menu_media(ctx: &egui::Context) {
     let frame = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| {
+        match d.remove_temp::<(String, u64)>(egui::Id::new(MENU_EMOJI_CLICK)).filter(|c| c.1 + 1 >= frame) {
+            Some((markdown, _)) => d.insert_temp(egui::Id::new(MENU_EMOJI), markdown),
+            None => d.remove::<String>(egui::Id::new(MENU_EMOJI)),
+        }
+        expression_manager::claim(d, frame);
         let click = d.remove_temp::<(String, String, u64)>(egui::Id::new(MENU_MEDIA_CLICK));
         match click.filter(|c| c.2 + 1 >= frame) {
             Some((image, link, _)) => d.insert_temp(egui::Id::new(MENU_MEDIA), (image, link)),
@@ -1585,6 +1664,11 @@ pub fn gray_text(ui: &Ui, on: bool) {
 /// trilinear with mipmaps, so a 128 px icon shrunk to 40 px stays smooth
 /// instead of aliasing.
 pub const SMOOTH: egui::TextureOptions = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+
+/// Where the "Stats for Nerds" toggle lives (Discord's message menu).
+pub fn stats_id() -> egui::Id {
+    egui::Id::new("stats_for_nerds")
+}
 
 /// The smallest size Discord's CDN serves that covers `px` physical pixels.
 /// Asking for the drawn size keeps pictures sharp: the CDN resizes them
@@ -2375,6 +2459,9 @@ pub fn paint_status_dot(ui: &Ui, center: egui::Pos2, r: f32, status: &str, ring:
     }
     p.circle_filled(center, r + 2.5, ring);
     p.circle_filled(center, r, c);
+    if COLOR_SIGHTED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     match status {
         "idle" => {
             p.circle_filled(center - vec2(r * 0.45, r * 0.45), r * 0.62, ring);
@@ -2584,9 +2671,10 @@ pub fn format_unix(unix: i64, style: char) -> std::rc::Rc<str> {
 
 /// Discord's `<t:…:R>` wording (moment.js thresholds): "a few seconds ago",
 /// "a minute ago", "5 minutes ago", "an hour ago", "a day ago", "in 3 days"…
+/// (Rencord's DontRoundMyTimestamps counts down instead of to the nearest.)
 pub fn relative_time(secs: i64) -> String {
+    use rencord::plugins::dont_round_my_timestamps::{self as floor, Span};
     let s = secs.unsigned_abs() as f64;
-    let (m, h, d) = (s / 60.0, s / 3600.0, s / 86_400.0);
     // Whole sentences, not pieces: the word order differs by language.
     let when = |future: &'static str, past: &'static str, n: Option<i64>| {
         let template = if secs > 0 { future } else { past };
@@ -2595,28 +2683,47 @@ pub fn relative_time(secs: i64) -> String {
             None => crate::i18n::tr(template).to_string(),
         }
     };
+    match if floor::active() { floor::floored(s) } else { rounded_span(s) } {
+        Span::Seconds => when("in a few seconds", "a few seconds ago", None),
+        Span::Minute => when("in a minute", "a minute ago", None),
+        Span::Minutes(n) => when("in {n} minutes", "{n} minutes ago", Some(n)),
+        Span::Hour => when("in an hour", "an hour ago", None),
+        Span::Hours(n) => when("in {n} hours", "{n} hours ago", Some(n)),
+        Span::Day => when("in a day", "a day ago", None),
+        Span::Days(n) => when("in {n} days", "{n} days ago", Some(n)),
+        Span::Month => when("in a month", "a month ago", None),
+        Span::Months(n) => when("in {n} months", "{n} months ago", Some(n)),
+        Span::Year => when("in a year", "a year ago", None),
+        Span::Years(n) => when("in {n} years", "{n} years ago", Some(n)),
+    }
+}
+
+/// `s` seconds away, rounded to the nearest unit as Discord does.
+fn rounded_span(s: f64) -> rencord::plugins::dont_round_my_timestamps::Span {
+    use rencord::plugins::dont_round_my_timestamps::Span;
+    let (m, h, d) = (s / 60.0, s / 3600.0, s / 86_400.0);
     if s < 45.0 {
-        when("in a few seconds", "a few seconds ago", None)
+        Span::Seconds
     } else if s < 90.0 {
-        when("in a minute", "a minute ago", None)
+        Span::Minute
     } else if m < 45.0 {
-        when("in {n} minutes", "{n} minutes ago", Some(m.round() as i64))
+        Span::Minutes(m.round() as i64)
     } else if m < 90.0 {
-        when("in an hour", "an hour ago", None)
+        Span::Hour
     } else if h < 22.0 {
-        when("in {n} hours", "{n} hours ago", Some(h.round() as i64))
+        Span::Hours(h.round() as i64)
     } else if h < 36.0 {
-        when("in a day", "a day ago", None)
+        Span::Day
     } else if d < 26.0 {
-        when("in {n} days", "{n} days ago", Some(d.round() as i64))
+        Span::Days(d.round() as i64)
     } else if d < 45.0 {
-        when("in a month", "a month ago", None)
+        Span::Month
     } else if d < 320.0 {
-        when("in {n} months", "{n} months ago", Some((d / 30.4).round().max(2.0) as i64))
+        Span::Months((d / 30.4).round().max(2.0) as i64)
     } else if d < 548.0 {
-        when("in a year", "a year ago", None)
+        Span::Year
     } else {
-        when("in {n} years", "{n} years ago", Some((d / 365.0).round() as i64))
+        Span::Years((d / 365.0).round() as i64)
     }
 }
 

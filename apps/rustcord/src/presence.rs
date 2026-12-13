@@ -7,13 +7,14 @@
 //!   status. After that it is the status picked in the account's settings
 //!   ("online" when none), "idle" while you're away from an Online status,
 //!   with the custom status, the games' Rich Presence, the game detected
-//!   running (`crate::games`) and Spotify (nothing while Invisible; one game
+//!   running (`crate::games`) and Spotify (not while idle, as Discord's
+//!   Spotify store; nothing while Invisible; one game
 //!   at most).
 //! - Being away is counted from the last click, wheel turn, typed character,
 //!   window focus, channel switch or word said in a call, taken half a
 //!   second after a burst of them ends (moving the pointer isn't using it).
 //!   It's checked every 30 seconds, and as soon as you're back. After 10
-//!   minutes you're idle (`since` = when you were last active); after the
+//!   minutes (or what CustomIdle says) you're idle (`since` = when you were last active); after the
 //!   account's "Push Notification Inactive Timeout" (60 s unless set, 10
 //!   minutes at most) the session is `afk`, which lets Discord notify your
 //!   phone instead.
@@ -39,6 +40,23 @@ const CHECK: Duration = Duration::from_secs(30);
 const SETTLE_MS: u64 = 500;
 
 pub type Shared = Arc<Mutex<SelfPresence>>;
+
+/// What presence takes from Rencord plugins.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plugins {
+    /// CustomIdle: away this long is idle (`None` never).
+    pub idle_after: Option<u64>,
+    /// IgnoreActivities: what stays off your status.
+    pub ignore: Option<rencord::plugins::ignore_activities::Rules>,
+    /// SpotifyCrack: Spotify stays in your status while you're idle.
+    pub keep_spotify_on_idle: bool,
+}
+
+impl Default for Plugins {
+    fn default() -> Self {
+        Self { idle_after: Some(IDLE_MS), ignore: None, keep_spotify_on_idle: false }
+    }
+}
 
 /// What presence takes from the account's settings.
 pub struct Settings {
@@ -67,6 +85,11 @@ pub struct SelfPresence {
     idle_since: Option<u64>,
     afk: bool,
     afk_timeout: u32,
+    /// Away this long: idle (`None` never; CustomIdle changes it).
+    idle_after: Option<u64>,
+    /// SpotifyCrack: what Spotify plays stays while you're idle.
+    keep_spotify_on_idle: bool,
+    ignore: Option<rencord::plugins::ignore_activities::Rules>,
 }
 
 impl Default for SelfPresence {
@@ -84,6 +107,9 @@ impl Default for SelfPresence {
             idle_since: None,
             afk: false,
             afk_timeout: 60,
+            idle_after: Some(IDLE_MS),
+            keep_spotify_on_idle: false,
+            ignore: None,
         }
     }
 }
@@ -92,8 +118,8 @@ impl SelfPresence {
     /// A new login, like a fresh Discord web page (being away carries on).
     /// Returns the presence IDENTIFY starts with.
     pub fn start(&mut self, gateway: UnboundedSender<GatewayCommand>, on_expired: impl Fn() + Send + 'static) -> Value {
-        let (idle_since, afk) = (self.idle_since, self.afk);
-        *self = Self { gateway: Some(gateway), on_expired: Some(Box::new(on_expired)), idle_since, afk, ..Self::default() };
+        let (idle_since, afk, idle_after, ignore, keep_spotify_on_idle) = (self.idle_since, self.afk, self.idle_after, self.ignore.take(), self.keep_spotify_on_idle);
+        *self = Self { gateway: Some(gateway), on_expired: Some(Box::new(on_expired)), idle_since, afk, idle_after, ignore, keep_spotify_on_idle, ..Self::default() };
         self.local(crate::app::now_ms())
     }
 
@@ -133,6 +159,19 @@ impl SelfPresence {
         self.push();
     }
 
+    /// What the plugins change (see [`Plugins`]); sent only if it changes your presence.
+    pub fn set_plugins(&mut self, p: Plugins) {
+        let now = crate::app::now_ms();
+        let before = self.opened.then(|| self.activities(now));
+        self.ignore = p.ignore;
+        self.keep_spotify_on_idle = p.keep_spotify_on_idle;
+        if before.is_some_and(|b| b != self.activities(now)) {
+            self.push();
+        }
+        self.idle_after = p.idle_after;
+        self.check(now);
+    }
+
     fn apply(&mut self, s: Settings) {
         self.status = s.status;
         self.custom = s.custom;
@@ -169,7 +208,11 @@ impl SelfPresence {
         all.extend(self.games.iter().cloned());
         // (As Discord's app: not when a game's Rich Presence already has its name.)
         all.extend(self.detected.iter().filter(|d| !self.games.iter().any(|g| g["name"] == d["name"])).cloned());
-        all.extend(self.spotify.clone());
+        // (As Discord's Spotify store: not while you're idle.)
+        all.extend(self.spotify.clone().filter(|_| self.idle_since.is_none() || self.keep_spotify_on_idle));
+        if let Some(rules) = &self.ignore {
+            all.retain(|a| !rules.hides(a));
+        }
         one_game(all)
     }
 
@@ -182,7 +225,7 @@ impl SelfPresence {
     /// The away check. Web changes idle, then afk, each on its own, and
     /// sends each: back from both, that is two presences a moment apart.
     fn check(&mut self, now: u64) {
-        let (idle_since, afk) = away(now, active_at(now), self.afk_timeout);
+        let (idle_since, afk) = away(now, active_at(now), self.afk_timeout, self.idle_after);
         AWAY.store(idle_since.is_some() || afk, Relaxed);
         if idle_since != self.idle_since {
             self.idle_since = idle_since;
@@ -356,9 +399,9 @@ fn last_used(start: u64, active: u64, typed: u64, now: u64) -> u64 {
 }
 
 /// Away at `now`: idle since when (if idle), and afk.
-fn away(now: u64, active_at: u64, afk_timeout: u32) -> (Option<u64>, bool) {
+fn away(now: u64, active_at: u64, afk_timeout: u32, idle_after: Option<u64>) -> (Option<u64>, bool) {
     let quiet = now.saturating_sub(active_at);
-    let idle_since = (quiet > IDLE_MS).then_some(active_at);
+    let idle_since = idle_after.filter(|after| quiet > *after).map(|_| active_at);
     let afk = afk_timeout == 0 || quiet > (u64::from(afk_timeout) * 1000).min(IDLE_MS);
     (idle_since, afk)
 }
@@ -432,6 +475,17 @@ mod tests {
     }
 
     #[test]
+    fn ignored_activities_stay_off_and_another_game_shows() {
+        let mut settings = rencord::PluginSettings::new(rencord::Plugin::settings(&rencord::plugins::IgnoreActivities), Default::default());
+        settings.set("idsList", rencord::SettingValue::Text("Game".into()));
+        let mut p = opened("online");
+        p.games = vec![json!({ "type": 0, "name": "Game" })];
+        p.detected = Some(json!({ "type": 0, "name": "Other" }));
+        p.ignore = Some(rencord::plugins::ignore_activities::Rules::from_settings(&settings));
+        assert_eq!(p.local(0)["activities"], json!([{ "type": 0, "name": "Other" }]));
+    }
+
+    #[test]
     fn invisible_shows_no_activities() {
         let mut p = opened("invisible");
         p.custom = Some(CustomStatus { text: "hi".into(), ..Default::default() });
@@ -479,6 +533,18 @@ mod tests {
     }
 
     #[test]
+    fn spotify_leaves_while_idle_unless_spotify_crack_keeps_it() {
+        let song = json!({ "type": 2, "name": "Spotify" });
+        let mut p = SelfPresence { opened: true, status: "dnd".into(), idle_since: Some(1), spotify: Some(song.clone()), ..Default::default() };
+        assert_eq!(p.local(10)["activities"], json!([]));
+        p.keep_spotify_on_idle = true;
+        assert_eq!(p.local(10)["activities"], json!([song.clone()]));
+        p.keep_spotify_on_idle = false;
+        p.idle_since = None;
+        assert_eq!(p.local(10)["activities"], json!([song]));
+    }
+
+    #[test]
     fn one_game_at_most() {
         let plain = json!({ "type": 0, "name": "Plain" });
         let rich = json!({ "type": 0, "name": "Rich", "details": "level 3" });
@@ -519,14 +585,22 @@ mod tests {
     #[test]
     fn away_after_the_inactive_timeout_and_idle_after_ten_minutes() {
         let at = 1_000_000;
-        assert_eq!(away(at + 30_000, at, 60), (None, false));
-        assert_eq!(away(at + 61_000, at, 60), (None, true));
-        assert_eq!(away(at + 61_000, at, 300), (None, false));
+        assert_eq!(away(at + 30_000, at, 60, Some(IDLE_MS)), (None, false));
+        assert_eq!(away(at + 61_000, at, 60, Some(IDLE_MS)), (None, true));
+        assert_eq!(away(at + 61_000, at, 300, Some(IDLE_MS)), (None, false));
         // A timeout over ten minutes counts as ten; 0 is always afk.
-        assert_eq!(away(at + IDLE_MS + 1, at, 3_600), (Some(at), true));
-        assert_eq!(away(at, at, 0), (None, true));
+        assert_eq!(away(at + IDLE_MS + 1, at, 3_600, Some(IDLE_MS)), (Some(at), true));
+        assert_eq!(away(at, at, 0, Some(IDLE_MS)), (None, true));
         // Input still settling: not away.
-        assert_eq!(away(at - 100, at, 0).0, None);
+        assert_eq!(away(at - 100, at, 0, Some(IDLE_MS)).0, None);
+    }
+
+    #[test]
+    fn idle_after_custom_idles_time_or_never() {
+        let at = 1_000_000;
+        assert_eq!(away(at + 120_001, at, 60, Some(120_000)), (Some(at), true));
+        assert_eq!(away(at + 119_000, at, 60, Some(120_000)).0, None);
+        assert_eq!(away(at + 10 * IDLE_MS, at, 60, None), (None, true));
     }
 
     #[test]

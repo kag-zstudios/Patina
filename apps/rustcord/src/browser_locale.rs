@@ -1,6 +1,6 @@
 //! The language and time zone in RustCord's client identity: the PC's, the
 //! way a browser on it reports them, because that is what Discord's own
-//! login page sends at sign-in (see `discord::fingerprint`, #153).
+//! login page sends at sign-in (see `discord::client_profile`, #153).
 //!
 //! The time zone is the system's. The languages are those the login page
 //! last reported, kept in `browser-languages.json` together with the PC's
@@ -20,17 +20,17 @@ fn strings(v: &Value) -> Vec<String> {
 /// At startup, before the first request.
 pub fn load() {
     match iana_time_zone::get_timezone() {
-        Ok(zone) if discord::fingerprint::set_timezone(&zone) => {}
-        Ok(_) | Err(_) => log::info!("identity: couldn't read the PC's time zone; sending none"),
+        Ok(zone) if discord::client_profile::set_timezone(&zone) => {}
+        Ok(_) | Err(_) => log::info!("client: couldn't read the PC's time zone; sending none"),
     }
     let pc = pc_languages();
     let saved = file().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    let from_page = saved.filter(|v| strings(&v["pc"]) == pc).map(|v| strings(&v["languages"])).filter(|l| discord::fingerprint::set_languages(l));
+    let from_page = saved.filter(|v| strings(&v["pc"]) == pc).map(|v| strings(&v["languages"])).filter(|l| discord::client_profile::set_languages(l));
     if from_page.is_none() {
-        discord::fingerprint::set_languages(&browser_languages(&pc));
+        discord::client_profile::set_languages(&browser_languages(&pc));
     }
     let source = if from_page.is_some() { "as the login page reported them" } else { "from the PC's" };
-    log::info!("identity: languages {} ({source})", discord::fingerprint::languages().join(", "));
+    log::info!("client: languages {} ({source})", discord::client_profile::languages().join(", "));
 }
 
 /// What the login page reported (`env:` in login-handoff.js): its languages,
@@ -39,18 +39,18 @@ pub fn load() {
 pub fn from_login_page(text: &str) {
     let Ok(v) = serde_json::from_str::<Value>(text) else { return };
     let languages = strings(&v["languages"]);
-    if languages != discord::fingerprint::languages() && discord::fingerprint::set_languages(&languages) {
-        log::info!("identity: languages {} (as the login page reports them)", languages.join(", "));
+    if languages != discord::client_profile::languages() && discord::client_profile::set_languages(&languages) {
+        log::info!("client: languages {} (as the login page reports them)", languages.join(", "));
         if let Some(f) = file() {
             let _ = std::fs::write(f, json!({ "pc": pc_languages(), "languages": languages }).to_string());
         }
     }
     // (Whether they agree, not the zone itself: logs end up in public issues.)
-    let system = discord::fingerprint::timezone();
+    let system = discord::client_profile::timezone();
     if let Some(zone) = v["zone"].as_str().filter(|z| Some(*z) != system.as_deref()) {
-        if discord::fingerprint::set_timezone(zone) {
+        if discord::client_profile::set_timezone(zone) {
             let why = if system.is_some() { "isn't the one the system named" } else { "is the only one known" };
-            log::info!("identity: the login page's time zone {why}; using the page's");
+            log::info!("client: the login page's time zone {why}; using the page's");
         }
     }
     if let Some(locale) = v["locale"].as_str() {

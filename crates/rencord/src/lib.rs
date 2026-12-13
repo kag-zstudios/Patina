@@ -59,6 +59,8 @@ pub enum ActionOutcome {
     RemoveMessage,
     /// Open this address in the browser (the client opens https ones only).
     OpenUrl(String),
+    /// Show the message's text as written and its data as JSON.
+    ViewRaw { content: String, json: String },
 }
 
 /// A Rencord plugin. Every hook has a no-op default, so a plugin only
@@ -192,12 +194,11 @@ impl Rencord {
             .map(|plugin| {
                 let meta = plugin.meta();
                 let saved = file.plugins.get(meta.id);
+                // (Credentials never come from the file: the client fills them in.)
+                let settings = PluginSettings::new(plugin.settings(), saved.map(|s| s.settings.clone()).unwrap_or_default());
                 Entry {
                     enabled: saved.map(|s| s.enabled).unwrap_or(meta.default_enabled),
-                    settings: PluginSettings::new(
-                        plugin.settings(),
-                        saved.map(|s| s.settings.clone()).unwrap_or_default(),
-                    ),
+                    settings: PluginSettings::new(plugin.settings(), settings.saved_values()),
                     plugin,
                     meta,
                     crashed: None,
@@ -222,7 +223,7 @@ impl Rencord {
                 .map(|e| {
                     (
                         e.meta.id.to_string(),
-                        PluginConfig { enabled: e.enabled, settings: e.settings.values().clone() },
+                        PluginConfig { enabled: e.enabled, settings: e.settings.saved_values() },
                     )
                 })
                 .collect(),
@@ -277,6 +278,13 @@ impl Rencord {
         if let Some(e) = self.entries.get_mut(index) {
             e.settings.set(key, value);
             self.save();
+        }
+    }
+
+    /// Set a credential the client keeps itself (nothing is written to rencord.json).
+    pub fn set_secret(&mut self, index: usize, key: &str, value: String) {
+        if let Some(e) = self.entries.get_mut(index).filter(|e| e.settings.is_secret(key)) {
+            e.settings.set(key, SettingValue::Text(value));
         }
     }
 

@@ -1711,6 +1711,11 @@ pub mod icon {
     pub const PLAY: &str = "\u{E768}";
     pub const PAUSE: &str = "\u{E769}";
     pub const MUTE: &str = "\u{E74F}";
+    /// Segoe's Bookmarks and Clock glyphs (E8A4, E917): Discord's own icon set
+    /// has no ribbon or clock, so these come from the system Segoe fonts the
+    /// icon family falls back to on Windows.
+    pub const BOOKMARK: &str = "\u{E8A4}";
+    pub const CLOCK: &str = "\u{E917}";
 }
 
 /// `RichText` in the bold family.

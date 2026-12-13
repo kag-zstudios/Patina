@@ -26,10 +26,10 @@ const EXPIRY: &[(u32, &str)] = &[
 const USES: &[(u32, &str)] = &[(0, "No limit"), (1, "1 use"), (5, "5 uses"), (10, "10 uses"), (25, "25 uses"), (50, "50 uses"), (100, "100 uses")];
 
 /// `api_results` tag for Discord's user affinities.
-const AFFINITIES: &str = "invite_affinities";
+pub(super) const AFFINITIES: &str = "invite_affinities";
 
-/// Discord's defaults for a fresh invite: 30 days, no use limit.
-const DEFAULT_MAX_AGE: u32 = 2_592_000;
+/// Discord's defaults for a fresh invite: 7 days, no use limit.
+const DEFAULT_MAX_AGE: u32 = 604_800;
 
 const WIDTH: f32 = 480.0;
 /// Content inset: the 1 px border plus 24 px of padding.
@@ -104,14 +104,14 @@ impl RustCord {
             dropdown: None,
             opened_frame: self.ctx.cumulative_pass_nr(),
         };
-        self.backend.send(Command::CreateInvite { channel, max_age: m.max_age, max_uses: m.max_uses, temporary: m.temporary });
+        self.backend.send(Command::CreateInvite { channel, max_age: m.max_age, max_uses: m.max_uses, temporary: m.temporary, captcha: None });
         self.invite = Some(m);
         // Discord orders the list by who you talk to most (its user affinities).
         self.api_get_once(AFFINITIES, "/users/@me/affinities/v2/users");
     }
 
     /// Discord's communication probability per user (higher first in the list).
-    fn affinities(&self) -> HashMap<Id, f64> {
+    pub(super) fn affinities(&self) -> HashMap<Id, f64> {
         let Some(Ok(v)) = self.api_result(AFFINITIES) else { return HashMap::new() };
         v["user_affinities"]
             .as_array()
@@ -327,7 +327,7 @@ impl RustCord {
             let copy = Rect::from_min_size(pos2(input.right() - 5.0 - 73.0, input.center().y - 15.0), vec2(73.0, 30.0));
             let (shown, fg) = match &m.link {
                 Some(Ok(link)) => (link.clone(), t.text_normal),
-                Some(Err(_)) => (crate::i18n::tr("Couldn't create an invite").to_string(), t.danger),
+                Some(Err(why)) => (if why.is_empty() { crate::i18n::tr("Couldn't create an invite").to_string() } else { why.clone() }, t.danger),
                 None => (crate::i18n::tr("Creating an invite…").to_string(), t.text_muted),
             };
             line(&p, pos2(input.left() + 11.0, input.center().y), Align2::LEFT_CENTER, &shown, FontId::proportional(16.0), fg, copy.left() - input.left() - 20.0);
@@ -353,7 +353,7 @@ impl RustCord {
             if copied {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
             }
-            // "Your invite link expires in 30 days. Edit invite link."
+            // "Your invite link expires in 7 days. Edit invite link."
             let note_y = input.bottom() + 16.0 + 8.0;
             let expiry = match EXPIRY.iter().find(|(s, _)| *s == m.max_age).map_or(2592000, |(s, _)| *s) {
                 1800 => "in 30 minutes",
@@ -397,7 +397,7 @@ impl RustCord {
             m.link = None;
             m.copied = None;
             m.sent.clear();
-            self.backend.send(Command::CreateInvite { channel: m.channel, max_age, max_uses, temporary });
+            self.backend.send(Command::CreateInvite { channel: m.channel, max_age, max_uses, temporary, captcha: None });
         }
         if !close {
             self.invite = Some(m);

@@ -13,6 +13,7 @@ use crate::features::MentionQuery;
 use crate::store::ListItem;
 use discord::model::{channel_kind, Id, User};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, Order, Rect, Sense, Stroke};
+use rencord::plugins::{favorite_emoji_first, no_server_emojis};
 use std::collections::HashSet;
 
 const MENTION_EVERYONE: u64 = 1 << 17;
@@ -239,7 +240,7 @@ impl RustCord {
     /// ones, other servers' last. Emoji you can't use here (Nitro-locked,
     /// or other servers' where the channel forbids them) aren't offered.
     fn emoji_entries(&self, ch: Id, query: &str) -> Vec<Entry> {
-        let rules = self.emoji_rules(Some(ch));
+        let rules = self.chat_emoji_rules(Some(ch));
         let q = query.to_lowercase();
         let rank = |name: &str| -> Option<u8> {
             if name == q {
@@ -253,8 +254,17 @@ impl RustCord {
             }
         };
         let here = rules.here;
-        let mut hits: Vec<((u8, u8), Entry)> = Vec::new();
+        // Rencord's FavoriteEmojiFirst: favourite emoji lead the list.
+        let favourites = self.compose.frecency.as_ref().filter(|_| self.rencord.enabled(favorite_emoji_first::ID).is_some()).map_or(&[][..], |f| &f.favorite_emoji[..]);
+        let favourite_ids: Vec<u64> = favourites.iter().filter_map(|k| k.parse().ok()).collect();
+        let favourite_unicode: Vec<String> = favourites.iter().filter(|k| k.parse::<u64>().is_err()).filter_map(|k| super::emoji_frecency::unicode_from_key(k)).collect();
+        // Rencord's NoServerEmojis: only some servers' emoji, or none.
+        let servers = self.rencord.enabled(no_server_emojis::ID).map(|p| &p.settings);
+        let mut hits = Vec::new();
         for gid in here.iter().chain(self.store.guild_order.iter().filter(|g| Some(**g) != here)) {
+            if servers.is_some_and(|s| !no_server_emojis::shows(s, Some(*gid) == here)) {
+                continue;
+            }
             let Some(g) = self.store.guilds.get(gid) else { continue };
             let usable = |e: &&discord::model::GuildEmoji| rules.access(*gid, e.animated, e.managed) == crate::features::EmojiAccess::Usable;
             for e in g.guild.emojis.iter().filter(|e| e.available != Some(false)).filter(usable) {
@@ -262,14 +272,17 @@ impl RustCord {
                 let Some(r) = rank(&name.to_lowercase()) else { continue };
                 let text = format!("<{}:{name}:{id}>", if e.animated { "a" } else { "" });
                 let entry = Entry::Emoji { name: name.clone(), url: discord::model::emoji_url(id, false, 48), text, unicode: false, from: Some(g.guild.name.clone()) };
-                hits.push(((r, if Some(*gid) == here { 0 } else { 2 }), entry));
+                let favourite = favourite_ids.contains(&id.0);
+                hits.push((favorite_emoji_first::order(favourite, (r, if Some(*gid) == here { 0 } else { 2 })), entry));
             }
         }
         for (emoji, name) in crate::emoji_data::CATEGORIES.iter().flat_map(|(_, items)| items.iter()) {
             if let Some(r) = crate::emoji::search_rank(emoji, name, &q) {
-                let emoji = crate::emoji::in_chosen_tone(emoji);
+                let toned = crate::emoji::in_chosen_tone(emoji);
+                let favourite = favourite_unicode.iter().any(|f| f == emoji || *f == *toned);
+                let emoji = toned;
                 let entry = Entry::Emoji { name: name.to_string(), url: crate::emoji::twemoji_url(&emoji), text: emoji.to_string(), unicode: true, from: None };
-                hits.push(((r, 1), entry));
+                hits.push((favorite_emoji_first::order(favourite, (r, 1)), entry));
             }
         }
         // (A stable sort: the picker's order survives within a rank.)
@@ -428,6 +441,9 @@ impl RustCord {
                 self.backend.send(crate::backend::Command::SearchMembers { guild: g, query: m.query.clone() });
                 self.compose.mention_searched = Some(key);
             }
+        }
+        if m.sigil == ':' && self.compose.frecency.is_none() && self.rencord.enabled(favorite_emoji_first::ID).is_some() {
+            self.want_frecency();
         }
         let entries = self.mention_entries(ch, m.sigil, &m.query);
         self.compose.mention_rows = entries.len();

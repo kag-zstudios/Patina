@@ -638,6 +638,8 @@ pub struct Games {
     pub adding: Option<(Option<String>, String)>,
     /// The detected game last put in your presence (None: nothing yet this session).
     pub sent: Option<Option<serde_json::Value>>,
+    /// Rencord's AutoDNDWhilePlaying: the status to put back when the game closes.
+    pub status_before: Option<String>,
 }
 
 /// What [`Games::poll`] found.

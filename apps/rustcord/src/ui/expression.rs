@@ -91,6 +91,12 @@ impl PanelRects {
     pub(super) fn body(&self) -> Rect {
         self.body
     }
+
+    /// Room for a `w` px button after the search box, taken from its end.
+    pub(super) fn after_search(&mut self, w: f32) -> Rect {
+        self.search.max.x -= w + 8.0;
+        Rect::from_min_max(pos2(self.search.right() + 8.0, self.search.top()), pos2(self.search.right() + 8.0 + w, self.search.bottom()))
+    }
 }
 
 pub(super) fn panel_rects(full: Rect, tabs: bool, footer: bool) -> PanelRects {
@@ -974,6 +980,7 @@ impl RustCord {
                 self.close_expression();
                 self.emoji_picker = None;
                 let frame = self.ctx.cumulative_pass_nr();
+                let favourites = self.rencord.enabled(rencord::plugins::better_gif_picker::ID).is_some();
                 self.compose.expression = Some(ExpressionPicker {
                     channel,
                     tab,
@@ -984,7 +991,7 @@ impl RustCord {
                     sticker_hovered: None,
                     emoji_search: String::new(),
                     emoji_hovered: None,
-                    gif_page: GifPage::Home,
+                    gif_page: if favourites { GifPage::Favourites } else { GifPage::Home },
                     favourites_search: String::new(),
                 });
                 self.enter_tab(tab);
@@ -1400,7 +1407,9 @@ impl RustCord {
         let sections = self.sticker_sections(channel, &search);
         let here = self.store.channels.get(&channel).and_then(|c| c.guild_id);
         let nitro = self.store.me.as_ref().and_then(|m| m.premium_type).unwrap_or(0) > 0;
-        let locked = |s: &StickerItem| !nitro && Some(s.guild) != here;
+        // Rencord's FakeNitro: those go out as links instead (see `send_sticker`).
+        let fake = self.rencord.enabled(rencord::plugins::fake_nitro::ID).is_some_and(|e| rencord::plugins::fake_nitro::sticker_bypass(&e.settings));
+        let locked = |s: &StickerItem| !fake && !nitro && Some(s.guild) != here;
         // Discord's "Sticker animation" setting: 2 = never.
         let animate = super::sticker_animation() != 2;
         let (mut send, mut hovered) = (None, None);
@@ -1417,10 +1426,13 @@ impl RustCord {
             let jump = rail(&mut rui, t, mem.with("rail"), &sections, active);
             let layout = grid_layout(&sections, grid_r.width(), 4, &collapsed);
             let mut gui = ui.new_child(UiBuilder::new().max_rect(grid_r));
+            let em = self.rencord.enabled(rencord::plugins::expression_manager::ID).map(|p| p.settings.clone());
+            let manages = |g: Id| self.store.guild_perms(g) & rencord::plugins::expression_manager::MANAGE_GUILD_EXPRESSIONS != 0;
             let (active, toggled) = section_grid(&mut gui, t, mem.with("grid"), &sections, &layout, &collapsed, jump, |ui, cell, si, i| {
                 let s = &sections[si].items[i];
                 let lock = locked(s);
-                let resp = ui.interact(cell, mem.with(("cell", si, i)), if lock { Sense::hover() } else { Sense::click() });
+                let resp = ui.interact(cell, mem.with(("cell", si, i)), if lock && em.is_none() { Sense::hover() } else { Sense::click() });
+                super::expression_manager::picker_context(&resp, em.as_ref(), manages(s.guild), || rencord::plugins::expression_manager::Expression::Sticker { id: s.id, name: s.name.clone(), format: s.format });
                 let hot = resp.hovered();
                 if hot {
                     hovered = Some(s.id);
@@ -1432,7 +1444,7 @@ impl RustCord {
                 // Discord's picker plays a sticker while it's hovered (unless
                 // sticker animation is off).
                 paint_sticker(ui, inner, s.id, s.format, hot && animate, lock.then(|| crate::style::rgba(255, 255, 255, 90)));
-                if resp.on_hover_cursor(if lock { CursorIcon::NotAllowed } else { CursorIcon::PointingHand }).clicked() {
+                if resp.on_hover_cursor(if lock { CursorIcon::NotAllowed } else { CursorIcon::PointingHand }).clicked() && !lock {
                     send = Some(s.id);
                 }
             });
@@ -1472,12 +1484,33 @@ impl RustCord {
             p.sticker_search = search;
             p.sticker_hovered = shown;
         }
-        if let Some(id) = send {
-            self.send_sticker(channel, id);
+        let send = send.map(|id| (id, all().find(|s| s.id == id).map_or(1, |s| s.format)));
+        if let Some((id, format)) = send {
+            self.send_sticker(channel, id, format);
         }
     }
 
-    fn send_sticker(&mut self, channel: Id, id: Id) {
+    pub(super) fn send_sticker(&mut self, channel: Id, id: Id, format: u8) {
+        if let Some(link) = self.fake_nitro_sticker(channel, id) {
+            self.send_message(channel, link);
+            self.fake_nitro_embed_notice(channel);
+            self.close_expression();
+            return;
+        }
+        // Rencord's StickerPaste: into the message box, sent with the next
+        // message (Discord's limit is three a message).
+        if self.rencord.enabled(rencord::plugins::sticker_paste::ID).is_some() {
+            rencord::plugins::sticker_paste::add(self.draft_stickers.entry(channel).or_default(), (id, format));
+            self.remember_sticker(id);
+            self.close_expression();
+            self.compose.focus_composer = true;
+            return;
+        }
+        self.post_sticker(channel, id);
+    }
+
+    /// Sends sticker `id` on its own (as the reply, when replying).
+    pub(super) fn post_sticker(&mut self, channel: Id, id: Id) {
         let mut body = json!({ "content": "", "sticker_ids": [id.to_string()], "nonce": Id::from_timestamp_ms(crate::app::now_ms()).0.to_string() });
         // Replying: the sticker is the reply, like a GIF or text would be.
         if let Some(r) = self.reply.take_if(|r| r.channel == channel) {
@@ -1487,13 +1520,31 @@ impl RustCord {
             }
         }
         self.api("sticker:send", Method::POST, format!("/channels/{channel}/messages"), Some(body));
-        // Discord only learns what you use from the client: remember it here.
+        self.remember_sticker(id);
+        self.close_expression();
+    }
+
+    /// Discord only learns what you use from the client: remember it here.
+    fn remember_sticker(&mut self, id: Id) {
         let list = self.compose.recent_stickers.get_or_insert_with(Vec::new);
         list.retain(|s| *s != id);
         list.insert(0, id);
         list.truncate(FREQUENT_STICKERS);
         crate::features::save_recent_stickers(self.config_dir.as_deref(), list);
-        self.close_expression();
+    }
+
+    /// Rencord's FakeNitro: a sticker you can't use here without Nitro, as
+    /// the link to its picture that goes out instead.
+    fn fake_nitro_sticker(&self, channel: Id, id: Id) -> Option<String> {
+        use rencord::plugins::fake_nitro;
+        let e = self.rencord.enabled(fake_nitro::ID).filter(|e| fake_nitro::sticker_bypass(&e.settings))?;
+        let nitro = self.store.me.as_ref().and_then(|m| m.premium_type).unwrap_or(0) > 0;
+        let here = self.store.channels.get(&channel).and_then(|c| c.guild_id);
+        let (gid, s) = self.store.guilds.iter().find_map(|(gid, g)| g.guild.stickers.iter().find(|s| s.id == id).map(|s| (*gid, s)))?;
+        if (nitro || Some(gid) == here) && s.available != Some(false) {
+            return None;
+        }
+        fake_nitro::sticker_link(&e.settings, id, &s.name, s.format_type)
     }
 
     // ---- emoji ------------------------------------------------------------
@@ -1632,8 +1683,14 @@ impl RustCord {
         let mut sui = ui.new_child(UiBuilder::new().max_rect(r.search.with_max_x(tone_button.left() - 12.0)));
         let (resp, _) = search_field(&mut sui, t, search, hint, salt, focus);
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        let sections = self.emoji_sections(search, self.emoji_rules(channel), salt == "react");
+        // (FakeNitro's bypass is for what goes into a message.)
+        let into_message = salt == "expr" || self.emoji_picker.as_ref().is_some_and(|p| matches!(p.target, PickerTarget::Insert { .. }));
+        let rules = if into_message { self.chat_emoji_rules(channel) } else { self.emoji_rules(channel) };
+        let sections = self.emoji_sections(search, rules, salt == "react");
         let (mut picked, mut hovered, mut anim_now) = (None, None, None);
+        // ExpressionManager: a right-click menu on custom emoji.
+        let em = self.rencord.enabled(rencord::plugins::expression_manager::ID).map(|p| p.settings.clone());
+        let manages = |g: Option<Id>| g.is_some_and(|g| self.store.guild_perms(g) & rencord::plugins::expression_manager::MANAGE_GUILD_EXPRESSIONS != 0);
         if sections.is_empty() {
             centred_note(ui, t, r.body, crate::i18n::tr("No emoji match that search."));
         } else {
@@ -1653,7 +1710,10 @@ impl RustCord {
                 let section = &sections[si];
                 let e = &section.items[i];
                 let lock = e.locked();
-                let resp = ui.interact(cell, mem.with(("cell", si, i)), if lock { Sense::hover() } else { Sense::click() });
+                let resp = ui.interact(cell, mem.with(("cell", si, i)), if lock && em.is_none() { Sense::hover() } else { Sense::click() });
+                if let EmojiItem::Custom { id, name, animated, .. } = e {
+                    super::expression_manager::picker_context(&resp, em.as_ref(), manages(section.guild), || rencord::plugins::expression_manager::Expression::Emoji { id: *id, name: name.clone(), animated: *animated });
+                }
                 let mut uri = e.still();
                 if resp.hovered() {
                     ui.painter().rect_filled(cell, 4.0, t.bg_hover);
@@ -1730,7 +1790,7 @@ impl RustCord {
         }
         if let Some((value, keep)) = picked {
             // The composer path of `pick_emoji` (draft text, Frequently Used).
-            self.emoji_picker = Some(EmojiPicker { target: PickerTarget::Insert { channel }, pos: Pos2::ZERO, search: String::new(), opened_frame: 0, hovered: None });
+            self.emoji_picker = Some(EmojiPicker { target: PickerTarget::Insert { channel }, pos: Pos2::ZERO, search: String::new(), opened_frame: 0, hovered: None, burst: false });
             self.pick_emoji(value, false);
             self.emoji_picker = None;
             if !keep {

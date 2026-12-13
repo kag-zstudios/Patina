@@ -1,7 +1,7 @@
 //! Discord REST client with 429 handling.
 //!
 //! Discord's API is reached over a connection shaped like the browser RustCord
-//! names (see `fingerprint::browser_emulation`); everything else goes through
+//! names (see `client_profile::browser_profile`); everything else goes through
 //! an ordinary client.
 
 use crate::model::{Gif, GuildProfile, Id, Message, OutgoingMessage, ReactionEmoji, Upload, UploadData, User, UserProfile};
@@ -399,20 +399,20 @@ fn discord_headers() -> reqwest::header::HeaderMap {
             h.insert(name, v);
         }
     };
-    put("x-super-properties", crate::fingerprint::super_properties());
-    put("x-discord-locale", crate::fingerprint::discord_locale().into());
-    if let Some(zone) = crate::fingerprint::timezone() {
+    put("x-super-properties", crate::client_profile::super_properties());
+    put("x-discord-locale", crate::client_profile::discord_locale().into());
+    if let Some(zone) = crate::client_profile::timezone() {
         put("x-discord-timezone", zone);
     }
-    put("x-debug-options", crate::fingerprint::DEBUG_OPTIONS.into());
+    put("x-debug-options", crate::client_profile::DEBUG_OPTIONS.into());
     put("accept", "*/*".into());
-    put("accept-language", crate::fingerprint::accept_language());
+    put("accept-language", crate::client_profile::accept_language());
     // What the browser asks for (and the client unpacks).
-    put("accept-encoding", crate::fingerprint::accept_encoding().into());
+    put("accept-encoding", crate::client_profile::accept_encoding().into());
     put("referer", "https://discord.com/channels/@me".into());
     // What the browser adds to a page's own API calls (the web client's are
     // XMLHttpRequests from discord.com to discord.com).
-    for (name, value) in crate::fingerprint::client_hints().into_iter().flatten() {
+    for (name, value) in crate::client_profile::client_hints().into_iter().flatten() {
         put(name, value);
     }
     put("sec-fetch-dest", "empty".into());
@@ -443,9 +443,9 @@ impl Http {
     pub fn new(token: Option<String>) -> Self {
         // (The emulation first: it sets the default headers, which RustCord's own replace.)
         let client = wreq::Client::builder()
-            .emulation(crate::fingerprint::browser_emulation())
+            .emulation(crate::client_profile::browser_profile())
             .default_headers(discord_headers())
-            .user_agent(crate::fingerprint::user_agent())
+            .user_agent(crate::client_profile::user_agent())
             .timeout(Duration::from_secs(30))
             .build()
             .expect("failed to build HTTP client");
@@ -748,6 +748,15 @@ impl Http {
         Ok(serde_json::from_value(self.send_json(Method::GET, &path, None, &[], held).await?)?)
     }
 
+    /// The page of messages just after `after` (oldest first in time, newest
+    /// first in the answer): `after` 0 is a channel's very first messages
+    /// (Rencord's JumpToTop), then each next page down. Paced like older pages.
+    pub async fn messages_after(&self, channel: Id, after: Id, limit: u8) -> Result<Vec<Message>> {
+        let held = ratelimit::history_page().await;
+        let path = format!("/channels/{channel}/messages?after={after}&limit={limit}");
+        Ok(serde_json::from_value(self.send_json(Method::GET, &path, None, &[], held).await?)?)
+    }
+
     pub async fn send_message(&self, msg: &OutgoingMessage) -> Result<Message> {
         let body = serde_json::to_value(msg)?;
         let path = format!("/channels/{}/messages", msg.channel_id);
@@ -764,7 +773,12 @@ impl Http {
 
     /// Send a message whose files go to Discord's storage first.
     async fn send_with_stored_files(&self, path: &str, mut payload: Value, msg: &OutgoingMessage) -> Result<Message> {
-        payload["attachments"] = Value::Array(self.store_files(msg.channel_id, &msg.uploads).await?);
+        let mut attachments = self.store_files(msg.channel_id, &msg.uploads).await?;
+        if let (Some(voice), Some(first)) = (&msg.voice, attachments.first_mut()) {
+            first["duration_secs"] = json!(voice.duration_secs);
+            first["waveform"] = json!(voice.waveform);
+        }
+        payload["attachments"] = Value::Array(attachments);
         Ok(serde_json::from_value(self.request(Method::POST, path, Some(payload)).await?)?)
     }
 
@@ -907,14 +921,65 @@ impl Http {
         self.request(Method::POST, &format!("/guilds/{guild}/channels"), Some(body)).await
     }
 
-    /// Invite link for a channel (7 days, unlimited uses — Discord's default).
-    /// A new invite to `channel` (Discord's invite modal defaults: 30 days,
-    /// no use limit, not temporary).
-    pub async fn create_invite(&self, channel: Id, max_age: u32, max_uses: u32, temporary: bool) -> Result<String> {
+    /// A new invite to `channel` (Discord's invite modal defaults: 7 days,
+    /// no use limit, not temporary), with the answer to a captcha Discord
+    /// demanded for it: the same request again with the answer's headers, as
+    /// Discord's client retries any captcha-challenged one.
+    pub async fn create_invite(&self, channel: Id, max_age: u32, max_uses: u32, temporary: bool, captcha: Option<&crate::model::CaptchaAnswer>) -> Result<String> {
+        let extra = captcha_headers(captcha);
         let v = self
-            .request(Method::POST, &format!("/channels/{channel}/invites"), Some(json!({ "max_age": max_age, "max_uses": max_uses, "temporary": temporary })))
+            .request_with(Method::POST, &format!("/channels/{channel}/invites"), Some(json!({ "max_age": max_age, "max_uses": max_uses, "temporary": temporary })), &extra)
             .await?;
         v["code"].as_str().map(|c| format!("https://discord.gg/{c}")).ok_or_else(|| anyhow!("Discord didn't return an invite code"))
+    }
+
+    // A forum post's own actions, from its context menu (Discord's routes,
+    // read from its client 2026-12-12: a post is a thread channel).
+
+    /// Close a post — archived and locked, no new replies — or reopen it.
+    pub async fn set_thread_closed(&self, thread: Id, closed: bool) -> Result<()> {
+        self.request(Method::PATCH, &format!("/channels/{thread}"), Some(json!({ "archived": closed, "locked": closed }))).await?;
+        Ok(())
+    }
+
+    /// Unlock a post that is locked but still open.
+    pub async fn unlock_thread(&self, thread: Id) -> Result<()> {
+        self.request(Method::PATCH, &format!("/channels/{thread}"), Some(json!({ "locked": false }))).await?;
+        Ok(())
+    }
+
+    /// The forum tags a post carries.
+    pub async fn set_thread_tags(&self, thread: Id, tags: &[Id]) -> Result<()> {
+        let body = json!({ "applied_tags": tags.iter().map(|t| t.to_string()).collect::<Vec<_>>() });
+        self.request(Method::PATCH, &format!("/channels/{thread}"), Some(body)).await?;
+        Ok(())
+    }
+
+    /// Delete a forum post.
+    pub async fn delete_thread(&self, thread: Id) -> Result<()> {
+        self.request(Method::DELETE, &format!("/channels/{thread}"), None).await?;
+        Ok(())
+    }
+
+    /// Follow (`on`) or unfollow a post: your membership of it, which is what
+    /// carries its notifications into your list.
+    pub async fn set_thread_follow(&self, thread: Id, on: bool) -> Result<()> {
+        let path = format!("/channels/{thread}/thread-members/@me");
+        let method = if on { Method::PUT } else { Method::DELETE };
+        let body = if on { Some(json!({ "notify": true })) } else { None };
+        self.request(method, &path, body).await?;
+        Ok(())
+    }
+
+    /// A post's notification level (0 all messages, 1 @mentions, 2 nothing)
+    /// and, when `mute` is set, for how long it is muted (seconds).
+    pub async fn set_thread_notifications(&self, thread: Id, level: u8, mute: Option<u32>) -> Result<()> {
+        let mut body = json!({ "notification_level": level });
+        if let Some(seconds) = mute {
+            body["mute_config"] = json!({ "mute_duration": seconds, "selection_method": 1 });
+        }
+        self.request(Method::PATCH, &format!("/channels/{thread}/thread-members/@me/settings"), Some(body)).await?;
+        Ok(())
     }
 
     /// Accept (`true`) or ignore a message request.
@@ -1233,6 +1298,24 @@ impl Http {
         )?)
     }
 
+    /// An edit that also adds files (Rencord's AddAttachments): the new files
+    /// go to Discord's storage first, then the edit names them after the
+    /// attachments the message keeps (`attachments`, built by the caller from
+    /// the kept ids and the stored entries).
+    pub async fn edit_message_with_files(
+        &self,
+        channel: Id,
+        id: Id,
+        content: &str,
+        attachments: impl FnOnce(Vec<Value>) -> Value,
+        uploads: &[Upload],
+    ) -> Result<Message> {
+        let stored = self.store_files(channel, uploads).await?;
+        let path = format!("/channels/{channel}/messages/{id}");
+        let body = json!({ "content": content, "attachments": attachments(stored) });
+        Ok(serde_json::from_value(self.request(Method::PATCH, &path, Some(body)).await?)?)
+    }
+
     pub async fn delete_message(&self, channel: Id, id: Id) -> Result<()> {
         let path = format!("/channels/{channel}/messages/{id}");
         self.request(Method::DELETE, &path, None).await?;
@@ -1246,9 +1329,8 @@ impl Http {
     }
 
     /// Add (`add = true`) or remove your reaction.
-    pub async fn react(&self, channel: Id, message: Id, emoji: &ReactionEmoji, add: bool) -> Result<()> {
-        let path = format!("/channels/{channel}/messages/{message}/reactions/{}/@me", emoji.api_path());
-        let method = if add { Method::PUT } else { Method::DELETE };
+    pub async fn react(&self, channel: Id, message: Id, emoji: &ReactionEmoji, add: bool, burst: bool) -> Result<()> {
+        let (method, path) = reaction_request(channel, message, emoji, add, burst);
         self.request(method, &path, None).await?;
         Ok(())
     }
@@ -1265,9 +1347,31 @@ impl Http {
     }
 }
 
+/// Adding or taking away your reaction. A super reaction is added with
+/// `type=1`, and taken away by its type in the path with `burst=true`, as
+/// Discord web does.
+fn reaction_request(channel: Id, message: Id, emoji: &ReactionEmoji, add: bool, burst: bool) -> (Method, String) {
+    let base = format!("/channels/{channel}/messages/{message}/reactions/{}", emoji.api_path());
+    match (add, burst) {
+        (true, false) => (Method::PUT, format!("{base}/@me")),
+        (true, true) => (Method::PUT, format!("{base}/@me?type=1")),
+        (false, false) => (Method::DELETE, format!("{base}/@me")),
+        (false, true) => (Method::DELETE, format!("{base}/1/@me?burst=true")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn super_reactions_are_sent_by_their_type() {
+        let crab = ReactionEmoji::unicode("🦀");
+        let path = |add, burst| reaction_request(Id(9), Id(50), &crab, add, burst);
+        assert_eq!(path(true, false), (Method::PUT, "/channels/9/messages/50/reactions/%F0%9F%A6%80/@me".into()));
+        assert_eq!(path(true, true), (Method::PUT, "/channels/9/messages/50/reactions/%F0%9F%A6%80/@me?type=1".into()));
+        assert_eq!(path(false, true), (Method::DELETE, "/channels/9/messages/50/reactions/%F0%9F%A6%80/1/@me?burst=true".into()));
+    }
 
     /// Requests carry what a browser adds to a page's own API calls, and the
     /// origin only on writes.
@@ -1282,7 +1386,7 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(get("sec-ch-ua-platform").as_deref(), Some("\"Windows\""));
             assert_eq!(get("sec-ch-ua-mobile").as_deref(), Some("?0"));
-            assert!(get("sec-ch-ua").is_some_and(|v| v.contains("\"Google Chrome\";v=\"")));
+            assert!(get("sec-ch-ua").is_some_and(|v| v.contains("\"Microsoft Edge\";v=\"")));
             assert_eq!(get("priority").as_deref(), Some("u=1, i"));
         }
         assert!(sends_origin(&Method::POST) && sends_origin(&Method::PATCH) && sends_origin(&Method::DELETE));

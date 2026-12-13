@@ -23,7 +23,7 @@ use std::sync::Arc;
 /// Discord's `.gridContainer` limit; the card adds its 4 + 1 px borders.
 const GRID_W: f32 = 516.0;
 /// `revealed` keys for spoilered embeds: this + the embed's index.
-const SPOILER_KEY: usize = 1_000_000;
+pub(super) const SPOILER_KEY: usize = 1_000_000;
 /// The external-link glyph (Discord's "open in browser" on players).
 const EXTERNAL: &str = "\u{E8A7}";
 
@@ -271,8 +271,13 @@ fn spoiler_tag(ui: &Ui, rect: Rect, hovered: bool) {
 /// A picture as Discord blurs hidden media: a tiny copy from its media
 /// proxy, stretched (so no full-size download before it is revealed).
 pub(super) fn blurred(url: &str) -> String {
+    blurred_at(url, 24)
+}
+
+/// [`blurred`] from a `px` × `px` copy: the smaller, the blurrier.
+pub(super) fn blurred_at(url: &str, px: u32) -> String {
     let base = url.split('#').next().unwrap_or(url);
-    format!("{base}{}format=webp&width=24&height=24", if base.contains('?') { '&' } else { '?' })
+    format!("{base}{}format=webp&width={px}&height={px}", if base.contains('?') { '&' } else { '?' })
 }
 
 impl RustCord {
@@ -294,6 +299,17 @@ impl RustCord {
             if e.kind.as_deref() == Some("poll_result") {
                 continue;
             }
+            // Rencord's Dearrow: DeArrow's title and thumbnail, and its button.
+            let dearrow = self.dearrow_embed(m.id, idx, e);
+            let swapped;
+            let e = match &dearrow {
+                Some((Some(d), _)) => {
+                    swapped = d.clone();
+                    &swapped
+                }
+                _ => e,
+            };
+            let dearrow_button = dearrow.map(|(_, on)| on).filter(|_| self.rencord.enabled(rencord::plugins::dearrow::ID).is_some_and(|p| !p.settings.bool("hideButton")));
             let parts = Parts::of(e);
             let hidden = spoilered(m, e) && !self.spoiler_shown((m.id, SPOILER_KEY + idx));
             // Spotify and Apple Music links are their players.
@@ -319,6 +335,15 @@ impl RustCord {
             }
             gap(ui);
             self.embed_card(ui, m, idx, e, &parts, &extras, hidden, can_suppress, actions);
+            if let Some(on) = dearrow_button {
+                let tip = if on { "This embed has been dearrowed, click to restore" } else { "Click to dearrow" };
+                let label = if on { "DeArrow: on" } else { "DeArrow: off" };
+                let t = &self.theme;
+                let r = ui.add(egui::Label::new(egui::RichText::new(label).size(11.5).color(if on { t.text_link } else { t.text_muted })).sense(egui::Sense::click()));
+                if r.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.dearrow_flip(m.id, idx);
+                }
+            }
         }
         if shown > 0 && m.components.is_empty() && m.reactions.is_empty() {
             ui.add_space(2.0);
@@ -362,6 +387,7 @@ impl RustCord {
             };
             let r = ui.add(egui::Image::new(url).fit_to_exact_size(vec2(w, h)).rounding(8.0).sense(Sense::click()));
             super::note_media(ui, &r, &e.gif_url().unwrap_or_else(|| still.clone()), e.url.as_deref().unwrap_or(&media.url));
+            super::a11y(&r, egui::WidgetType::ImageButton, self.gif_alt(e.url.as_deref().unwrap_or(&media.url)));
             if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 let image = e.gif_url().unwrap_or_else(|| still.clone());
                 let link = e.url.clone().unwrap_or_else(|| media.url.clone());
@@ -384,6 +410,12 @@ impl RustCord {
         let shown = media_sized(ui, img, w, h);
         let r = super::media_image(ui, super::anim(&shown), vec2(w, h), rounding, img.placeholder.as_deref());
         super::note_media(ui, &r, &url, &img.url);
+        super::a11y(&r, egui::WidgetType::ImageButton, crate::i18n::tr("Image"));
+        let tip = r.hovered().then(|| self.rencord.enabled(rencord::plugins::image_filename::ID)).flatten();
+        let r = match tip.and_then(|e| rencord::plugins::image_filename::link_tooltip(&img.url, e.settings.bool("showFullUrl"))) {
+            Some(name) => r.on_hover_text(name),
+            None => r,
+        };
         if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             actions.push(UiAction::View(crate::features::MediaView { image: url, video: None, link: img.url.clone(), size: Some((dw, dh)) }));
         }
@@ -500,7 +532,8 @@ impl RustCord {
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         ui.painter().rect_filled(rect, rounding, Color32::BLACK);
-        let player = self.video_player.as_ref().filter(|p| p.url == url);
+        // (One playing in Rencord's PictureInPicture window shows only there.)
+        let player = self.video_player.as_ref().filter(|p| p.url == url && !p.pip);
         // Nothing but the black box to show yet?
         let mut bare = true;
         match player.and_then(|p| p.texture.as_ref()) {
@@ -519,6 +552,35 @@ impl RustCord {
             }
         }
         self.video_overlay(ui, rect, &resp, url, rounding, bare, actions);
+        self.video_stats_overlay(ui, rect, url);
+    }
+
+    /// Discord's "Stats for Nerds" toggle puts the clip's state over it: its
+    /// picture's size, what it is doing, and where it is.
+    fn video_stats_overlay(&self, ui: &mut Ui, rect: Rect, url: &str) {
+        if !ui.ctx().data(|d| d.get_temp::<bool>(super::stats_id())).unwrap_or(false) {
+            return;
+        }
+        let player = self.video_player.as_ref().filter(|p| p.url == url);
+        let mut line = String::new();
+        if let Some(tex) = player.and_then(|p| p.texture.as_ref()) {
+            let ts = tex.size_vec2();
+            line = format!("{}x{} · ", ts.x as u32, ts.y as u32);
+        }
+        match player.map(|p| p.state()) {
+            Some(s) => {
+                line.push_str(if s.error.is_some() { "Error" } else if s.loading { "Loading…" } else if s.playing { "Playing" } else { "Paused" });
+                line.push_str(&format!(" {}", crate::video_player::fmt_time(s.position)));
+                if let Some(d) = s.duration {
+                    line.push_str(&format!(" / {}", crate::video_player::fmt_time(d)));
+                }
+            }
+            None => line.push_str("Loading…"),
+        }
+        let g = ui.painter().layout_no_wrap(line, FontId::monospace(12.0), Color32::PLACEHOLDER);
+        let bg = Rect::from_min_size(rect.min + vec2(6.0, 6.0), g.size() + vec2(8.0, 4.0));
+        ui.painter().rect_filled(bg, 4.0, Color32::from_black_alpha(153));
+        ui.painter().galley(bg.min + vec2(4.0, 2.0), g, Color32::WHITE);
     }
 
     /// The player's buttons over `rect` (shared by the chat and full screen),
@@ -527,6 +589,19 @@ impl RustCord {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn video_overlay(&self, ui: &mut Ui, rect: Rect, resp: &Response, url: &str, rounding: f32, bare: bool, actions: &mut Vec<UiAction>) {
         let painter = ui.painter_at(rect);
+        // Discord's download button, in the box's top-right corner while the
+        // pointer is over the video: it saves the clip as Discord sent it.
+        let dl = Rect::from_min_max(pos2(rect.right() - 38.0, rect.top() + 6.0), pos2(rect.right() - 6.0, rect.top() + 38.0));
+        let mut dl_hit = false;
+        if ui.rect_contains_pointer(rect) {
+            let dr = ui.interact(dl, resp.id.with("video_dl"), Sense::click());
+            painter.circle_filled(dl.center(), 15.0, Color32::from_black_alpha(if dr.hovered() { 200 } else { 153 }));
+            painter.text(dl.center(), Align2::CENTER_CENTER, icon::DOWNLOAD, icon_font(16.0), Color32::WHITE);
+            if dr.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Download")).clicked() {
+                dl_hit = true;
+                crate::media_copy::request(url, crate::media_copy::Kind::Save);
+            }
+        }
         let centre_button = |hovered: bool| {
             // Discord's is black at 60 %, which would vanish on a black box.
             let fill = if bare { crate::style::rgba(255, 255, 255, if hovered { 46 } else { 31 }) } else { Color32::from_black_alpha(if hovered { 200 } else { 153 }) };
@@ -535,7 +610,7 @@ impl RustCord {
         };
         let Some(p) = self.video_player.as_ref().filter(|p| p.url == url) else {
             centre_button(resp.hovered());
-            if resp.clone().on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            if !dl_hit && resp.clone().on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 actions.push(UiAction::VideoToggle(url.to_string()));
             }
             return;
@@ -583,6 +658,19 @@ impl RustCord {
             if clicked {
                 actions.push(UiAction::VideoFullscreen);
             }
+            let pip_button = self.rencord.enabled(rencord::plugins::picture_in_picture::ID).is_some();
+            // Where the buttons on the right start.
+            let buttons_left = bar.right() - if pip_button { 96.0 } else { 64.0 };
+            if pip_button {
+                let (c, clicked) = button(ui, buttons_left, "pip", if p.pip { "Exit Picture in Picture" } else { "Picture in Picture" });
+                // A screen with a smaller one in its lower right corner.
+                let outer = Rect::from_center_size(c, vec2(18.0, 14.0));
+                painter.rect_stroke(outer, 2.0, egui::Stroke::new(1.5_f32, Color32::WHITE));
+                painter.rect_filled(Rect::from_min_max(outer.center(), outer.max - vec2(2.0, 2.0)), 1.0, Color32::WHITE);
+                if clicked {
+                    actions.push(UiAction::VideoPip);
+                }
+            }
             let (c, clicked) = button(ui, bar.right() - 64.0, "mute", if p.muted { "Unmute" } else { "Mute" });
             painter.text(c, Align2::CENTER_CENTER, if p.muted { icon::MUTE } else { icon::SPEAK }, icon_font(18.0), Color32::WHITE);
             if clicked {
@@ -594,7 +682,7 @@ impl RustCord {
             let mut x = bar.left() + 32.0 + 8.0 + 4.0;
             let parts = [crate::video_player::fmt_time(st.position), "/".to_string(), total].map(|s| painter.layout_no_wrap(s, crate::style::medium(12.0), Color32::WHITE));
             let time_w = parts.iter().map(|g| g.size().x).sum::<f32>() + 4.0;
-            if x + time_w + 4.0 <= bar.right() - 64.0 {
+            if x + time_w + 4.0 <= buttons_left {
                 for (i, g) in parts.into_iter().enumerate() {
                     let w = g.size().x;
                     painter.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, Color32::WHITE);
@@ -605,7 +693,7 @@ impl RustCord {
             }
             // Seek bar in what is left (7 px either side): a 6 px rail with
             // round ends, blurple up to the position, a knob on hover.
-            let rail = Rect::from_min_max(pos2(x + 7.0, bar.center().y - 3.0), pos2(bar.right() - 64.0 - 7.0, bar.center().y + 3.0));
+            let rail = Rect::from_min_max(pos2(x + 7.0, bar.center().y - 3.0), pos2(buttons_left - 7.0, bar.center().y + 3.0));
             if rail.width() > 24.0 {
                 let sr = ui.interact(rail.expand2(vec2(0.0, 9.0)), seek_id, Sense::click_and_drag());
                 let frac = match st.duration {
@@ -632,7 +720,7 @@ impl RustCord {
             }
         }
         // A click on the picture itself plays / pauses.
-        if resp.clicked() && resp.interact_pointer_pos().is_some_and(|pos| !bar.contains(pos)) {
+        if resp.clicked() && !dl_hit && resp.interact_pointer_pos().is_some_and(|pos| !bar.contains(pos)) {
             actions.push(UiAction::VideoToggle(url.to_string()));
         }
     }
@@ -660,6 +748,40 @@ impl RustCord {
             }
             self.video_overlay(ui, rect, &resp, &url, 0.0, tex.is_none(), &mut actions);
         });
+        for a in actions {
+            self.apply_action(a);
+        }
+    }
+
+    /// Rencord's PictureInPicture: the playing video in a small window over
+    /// everything, in the lower right corner until it's dragged, playing on
+    /// while you move between channels.
+    pub fn video_pip_ui(&mut self, ctx: &egui::Context) {
+        let Some((url, aspect)) = self.video_player.as_ref().filter(|p| p.pip && !p.fullscreen).map(|p| {
+            let aspect = p.texture.as_ref().map(|t| t.size_vec2()).filter(|s| s.x > 0.0 && s.y > 0.0).map_or(16.0 / 9.0, |s| s.x / s.y);
+            (p.url.clone(), aspect)
+        }) else {
+            return;
+        };
+        let size = vec2(400.0, (400.0 / aspect).clamp(120.0, 400.0));
+        let screen = ctx.screen_rect();
+        let mut actions = Vec::new();
+        egui::Area::new(egui::Id::new("video_pip"))
+            .order(egui::Order::Foreground)
+            .movable(true)
+            .constrain(true)
+            .default_pos(screen.max - size - vec2(24.0, 24.0))
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                ui.painter().rect_filled(rect, 8.0, Color32::BLACK);
+                let tex = self.video_player.as_ref().and_then(|p| p.texture.as_ref());
+                if let Some(tex) = tex {
+                    let ts = tex.size_vec2();
+                    let scale = (rect.width() / ts.x).min(rect.height() / ts.y);
+                    egui::Image::from_texture(tex).rounding(8.0).paint_at(ui, Rect::from_center_size(rect.center(), ts * scale));
+                }
+                self.video_overlay(ui, rect, &resp, &url, 8.0, tex.is_none(), &mut actions);
+            });
         for a in actions {
             self.apply_action(a);
         }
@@ -1134,6 +1256,7 @@ impl RustCord {
                     let shown = media_sized(ui, img, iw, ih);
                     let r = super::media_image(ui, super::anim(&shown), vec2(iw, ih), 8.0, img.placeholder.as_deref());
                     super::note_media(ui, &r, &url, &img.url);
+                    super::a11y(&r, egui::WidgetType::ImageButton, crate::i18n::tr("Image"));
                     if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         let size = img.width.zip(img.height).map(|(w, h)| (w as f32, h as f32));
                         actions.push(UiAction::View(crate::features::MediaView { image: url, video: None, link: img.url.clone(), size }));

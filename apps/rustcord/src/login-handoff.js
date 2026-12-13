@@ -9,6 +9,8 @@
 (() => {
   if (window !== window.top || location.origin !== "https://discord.com") return;
   const capability = "__RUSTCORD_LOGIN_CAPABILITY__";
+  // Rencord's NoTrack.
+  const noTrack = "__RUSTCORD_NO_TRACK__" === "on";
   let delivered = false;
   // Set when Discord answers the login with a suspended account's token: that
   // one only opens Discord's appeal pages, so it is never handed over.
@@ -38,20 +40,30 @@
   // and error reports. RustCord sends none of that anywhere else, and not from
   // this page either. Those requests end the way they do behind a content
   // blocker (a failed request, which the page is built to shrug off); nothing
-  // leaves the PC. Signing in itself is untouched.
+  // leaves the PC. Signing in itself is untouched. With NoTrack on, the
+  // `track` endpoint and Sentry are stopped too, and every one of them is
+  // answered as if sent (an empty 204), so the page takes them as delivered.
   const isTracking = value => {
     try {
       const url = new URL(value, location.href);
-      return url.origin === "https://discord.com" && /^\/(api\/v\d+\/(science|metrics)|error-reporting-proxy)(\/|$)/.test(url.pathname);
+      if (noTrack && (url.hostname === "sentry.io" || url.hostname.endsWith(".sentry.io"))) return true;
+      return url.origin === "https://discord.com"
+        && (/^\/(api\/v\d+\/(science|metrics)|error-reporting-proxy)(\/|$)/.test(url.pathname) || (noTrack && /^\/api\/v\d+\/track(\/|$)/.test(url.pathname)));
     } catch { return false; }
   };
-  const failLocally = xhr => setTimeout(() => {
+  const answerLocally = xhr => setTimeout(() => {
     try {
       Object.defineProperty(xhr, "readyState", { value: 4, configurable: true });
-      Object.defineProperty(xhr, "status", { value: 0, configurable: true });
-      for (const type of ["readystatechange", "error", "loadend"]) xhr.dispatchEvent(new ProgressEvent(type));
+      Object.defineProperty(xhr, "status", { value: noTrack ? 204 : 0, configurable: true });
+      if (noTrack) {
+        Object.defineProperty(xhr, "statusText", { value: "No Content", configurable: true });
+        Object.defineProperty(xhr, "responseText", { value: "", configurable: true });
+        Object.defineProperty(xhr, "response", { value: xhr.responseType === "" || xhr.responseType === "text" ? "" : null, configurable: true });
+      }
+      for (const type of ["readystatechange", noTrack ? "load" : "error", "loadend"]) xhr.dispatchEvent(new ProgressEvent(type));
     } catch {}
   }, 0);
+  const answerFetch = () => noTrack ? Promise.resolve(new Response(null, { status: 204, statusText: "No Content" })) : Promise.reject(new TypeError("Failed to fetch"));
 
   // Status lines for RustCord: `diag` goes to its log, `note` is also shown
   // above the page. Never credential data.
@@ -182,7 +194,7 @@
     return setHeader.call(this, name, value);
   };
   XMLHttpRequest.prototype.send = function(...args) {
-    if (isTracking(urls.get(this))) { failLocally(this); return; }
+    if (isTracking(urls.get(this))) { answerLocally(this); return; }
     if (allowed(urls.get(this)) && trace(methods.get(this), urls.get(this))) {
       const where = shape(urls.get(this));
       this.addEventListener("loadend", () => { if (this.status >= 400) diag("Discord answered " + this.status + " to the page's " + where); });
@@ -199,7 +211,7 @@
   const originalFetch = window.fetch;
   window.fetch = function(input, init) {
     const url = input instanceof Request ? input.url : input;
-    if (isTracking(url)) return Promise.reject(new TypeError("Failed to fetch"));
+    if (isTracking(url)) return answerFetch();
     if (allowed(url)) {
       const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
       deliver(headers.get("authorization"), "page request");
@@ -213,10 +225,11 @@
     return result;
   };
 
-  // (Beacons are how a page reports on its way out. A refused one is `false`.)
+  // (Beacons are how a page reports on its way out. A refused one is `false`;
+  // NoTrack's are `true`, as if queued.)
   if (navigator.sendBeacon) {
     const beacon = navigator.sendBeacon.bind(navigator);
-    navigator.sendBeacon = (url, data) => isTracking(url) ? false : beacon(url, data);
+    navigator.sendBeacon = (url, data) => isTracking(url) ? noTrack : beacon(url, data);
   }
 
   // Passkeys. In this embedded engine, passkey *autofill* ("conditional mediation")

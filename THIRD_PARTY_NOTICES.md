@@ -7,7 +7,7 @@ Parts of RustCord are adapted from [Serein](https://github.com/ViceVerse-cz/Sere
 
 | RustCord file | Adapted from |
 | --- | --- |
-| `crates/discord/src/fingerprint.rs` | `crates/client-core/src/fingerprint.rs` |
+| `crates/discord/src/client_profile.rs` | `crates/client-core/src/client_profile.rs` |
 | `crates/discord/src/settings_proto.rs` | `crates/discord-protocol/src/guild_folders.rs`, `activity_sharing.rs` |
 | `apps/rustcord/src/login_view.rs` | `crates/platform/src/lib.rs` (`LoginView`) |
 | `apps/rustcord/src/login-handoff.js` | `crates/platform/src/login-handoff.js` |

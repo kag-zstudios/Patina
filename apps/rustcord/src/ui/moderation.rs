@@ -70,6 +70,14 @@ pub struct ModState {
     fetched: HashSet<(Id, Id)>,
 }
 
+impl ModState {
+    /// Close the member menu and its dialog.
+    pub fn close(&mut self) {
+        self.menu = None;
+        self.dialog = None;
+    }
+}
+
 struct Menu {
     guild: Id,
     user: User,
@@ -133,11 +141,21 @@ enum Pick {
     ServerMute(bool),
     ServerDeaf(bool),
     Disconnect,
+    /// BiggerStreamPreview's "View Stream Preview".
+    StreamPreview,
     Timeout,
     RemoveTimeout,
     Kick,
     Ban,
     CopyId,
+    /// CopyUserURLs' "Copy User URL".
+    CopyUrl,
+    /// ViewIcons' "View Avatar".
+    ViewAvatar,
+    /// Rencord's PermissionsViewer.
+    ViewPermissions,
+    /// Rencord's EditUsers.
+    EditUser,
 }
 
 /// The menu's rows in groups, with Discord's separators between the groups
@@ -165,10 +183,15 @@ impl Rows<'_> {
     }
 
     fn item(&mut self, ui: &mut Ui, glyph: Option<&str>, label: &str, danger: bool, pick: Pick) {
+        self.row(ui, glyph, label, danger, true, pick);
+    }
+
+    /// A row that is greyed out, and does nothing, until `enabled`.
+    fn row(&mut self, ui: &mut Ui, glyph: Option<&str>, label: &str, danger: bool, enabled: bool, pick: Pick) {
         self.begin(ui);
-        let r = super::ctx_row(ui, self.t, glyph, label, None, danger, true);
+        let r = super::ctx_row(ui, self.t, glyph, label, None, danger, enabled);
         self.other_hovered |= r.hovered();
-        if r.clicked() {
+        if enabled && r.clicked() {
             self.pick = Some(pick);
         }
     }
@@ -436,6 +459,10 @@ impl RustCord {
             }
         }
         self.context_menu = None;
+        self.reminder_menu = None;
+        self.reactions_menu = None;
+        self.role_popover = None;
+        self.member_popover = None;
         self.voice_ui.menu = None;
         self.moderation.menu = Some(Menu { guild, user, pos, opened: self.ctx.cumulative_pass_nr(), sub: None });
     }
@@ -659,6 +686,7 @@ impl RustCord {
     // ---- the menu ------------------------------------------------------------------------
 
     fn member_menu_ui(&mut self, ctx: &egui::Context) {
+        let max_volume = self.max_volume();
         let Some(menu) = self.moderation.menu.as_ref() else { return };
         let (g, user, pos, opened, open_sub) = (menu.guild, menu.user.clone(), menu.pos, menu.opened, menu.sub);
         if !self.store.guilds.contains_key(&g) {
@@ -685,6 +713,8 @@ impl RustCord {
         let my_call = self.voice.as_ref().filter(|v| v.connected).map(|v| v.channel);
         let in_my_call = their_voice.is_some() && their_voice == my_call;
         let flags = their_voice.map(|ch| self.store.voice_flags_in(ch, uid)).unwrap_or_default();
+        // BiggerStreamPreview: the row while someone else streams, usable once the picture is known.
+        let stream_preview = their_voice.filter(|_| flags.streaming && !is_me).and_then(|ch| self.menu_stream_preview(uid, ch));
         let volume = self.voice_ui.user_volume(uid);
         let stream_volume = self.watched_stream_volume(uid);
         let local_mute = self.voice_ui.locally_muted(uid);
@@ -694,6 +724,10 @@ impl RustCord {
         let deaf = self.self_deaf;
         let gs = &self.store.guilds[&g];
         let has_roles = gs.guild.roles.iter().any(|r| r.id != g);
+        let view_perms = self.rencord.enabled(rencord::plugins::permissions_viewer::ID).is_some();
+        let copy_url = self.rencord.enabled(rencord::plugins::copy_user_urls::ID).is_some();
+        let edit_users = self.rencord.enabled(rencord::plugins::edit_users::ID).is_some();
+        let view_avatar = self.rencord.enabled(rencord::plugins::view_icons::ID).map(|e| rencord::plugins::view_icons::size(&e.settings));
         // The Roles submenu: every role but @everyone, highest first; the ones
         // you can't hand out (managed, or not below your top role) greyed.
         let role_rows: Vec<(Id, String, u32, bool, bool)> = if open_sub.is_some_and(|(s, _)| s == Sub::Roles) {
@@ -722,6 +756,9 @@ impl RustCord {
                         rows.item(ui, None, label, false, Pick::FriendNickname);
                     }
                 }
+                if let Some(url) = &stream_preview {
+                    rows.row(ui, Some(crate::golive::SCREEN), "View Stream Preview", false, url.is_some(), Pick::StreamPreview);
+                }
                 if in_my_call {
                     rows.group();
                     if is_me {
@@ -730,7 +767,7 @@ impl RustCord {
                         rows.begin(ui);
                         let top = ui.cursor().top();
                         let mut v = volume;
-                        let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_volume", uid.0)), "User Volume", &mut v, 200.0);
+                        let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_volume", uid.0)), "User Volume", &mut v, max_volume);
                         let slider = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
                         rows.other_hovered |= ui.rect_contains_pointer(slider);
                         if changed || done {
@@ -738,7 +775,7 @@ impl RustCord {
                         }
                         if let Some(mut v) = stream_volume {
                             let top = ui.cursor().top();
-                            let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_stream_volume", uid.0)), "Stream Volume", &mut v, 200.0);
+                            let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_stream_volume", uid.0)), "Stream Volume", &mut v, max_volume);
                             let slider = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
                             rows.other_hovered |= ui.rect_contains_pointer(slider);
                             if changed || done {
@@ -757,9 +794,14 @@ impl RustCord {
                 if !is_me {
                     rows.item(ui, None, if blocked { "Unblock" } else { "Block" }, false, Pick::Block(!blocked));
                 }
-                if has(permissions::MANAGE_ROLES) && has_roles {
+                if (has(permissions::MANAGE_ROLES) && has_roles) || view_perms {
                     rows.group();
-                    roles_row = Some(rows.submenu(ui, "Roles", open_sub.is_some_and(|(s, _)| s == Sub::Roles)));
+                    if has(permissions::MANAGE_ROLES) && has_roles {
+                        roles_row = Some(rows.submenu(ui, "Roles", open_sub.is_some_and(|(s, _)| s == Sub::Roles)));
+                    }
+                    if view_perms {
+                        rows.item(ui, None, "View Permissions", false, Pick::ViewPermissions);
+                    }
                 }
                 if their_voice.is_some() {
                     rows.group();
@@ -792,6 +834,15 @@ impl RustCord {
                     rows.item(ui, None, &trf("Ban {name}", &[("name", &name)]), true, Pick::Ban);
                 }
                 rows.group();
+                if edit_users {
+                    rows.item(ui, Some(icon::EDIT), "Edit User", false, Pick::EditUser);
+                }
+                if view_avatar.is_some() {
+                    rows.item(ui, None, "View Avatar", false, Pick::ViewAvatar);
+                }
+                if copy_url {
+                    rows.item(ui, Some(icon::LINK), "Copy User URL", false, Pick::CopyUrl);
+                }
                 rows.item(ui, Some(icon::ID), "Copy User ID", false, Pick::CopyId);
             });
         });
@@ -895,12 +946,7 @@ impl RustCord {
             Pick::Mention => {
                 // Into the chat you're looking at, like the voice menu's.
                 if let Some(ch) = self.current_channel {
-                    let draft = self.drafts.entry(ch).or_default();
-                    if !draft.is_empty() && !draft.ends_with(' ') {
-                        draft.push(' ');
-                    }
-                    draft.push_str(&format!("<@{uid}> "));
-                    self.compose.focus_composer = true;
+                    self.insert_mention(ch, uid);
                 }
             }
             Pick::Message => self.open_dm_with(uid, String::new()),
@@ -942,6 +988,11 @@ impl RustCord {
                     self.mod_send(Op::Quiet("disconnect them"), Method::PATCH, member, Some(json!({ "channel_id": null })), "");
                 }
             }
+            Pick::StreamPreview => {
+                if let Some(url) = self.mod_voice_channel(g, uid).and_then(|ch| self.menu_stream_preview(uid, ch)).flatten() {
+                    self.view_stream_preview(url);
+                }
+            }
             Pick::Timeout => self.moderation.dialog = Some(Dialog::Timeout { guild: g, user, secs: 60, reason: String::new() }),
             Pick::RemoveTimeout => {
                 let name = user.display_name().to_string();
@@ -951,6 +1002,16 @@ impl RustCord {
             Pick::Kick => self.moderation.dialog = Some(Dialog::Kick { guild: g, user, reason: String::new() }),
             Pick::Ban => self.moderation.dialog = Some(Dialog::Ban { guild: g, user, reason: None, other: String::new(), history: 3600, history_open: false, error: false }),
             Pick::CopyId => self.ctx.copy_text(uid.to_string()),
+            Pick::EditUser => self.edit_user = Some((uid, discord::model::user_override(uid).cloned().unwrap_or_default())),
+            Pick::ViewAvatar => {
+                let url = user.avatar_animated(self.rencord.enabled(rencord::plugins::view_icons::ID).map_or(1024, |e| rencord::plugins::view_icons::size(&e.settings)));
+                self.viewer = Some(crate::features::MediaView { image: url.clone(), video: None, link: url, size: None });
+            }
+            Pick::CopyUrl => self.ctx.copy_text(rencord::plugins::copy_user_urls::user_url(uid.0)),
+            Pick::ViewPermissions => {
+                let channel = self.permissions_channel(g);
+                self.open_permissions(g, uid, channel, false);
+            }
         }
     }
 

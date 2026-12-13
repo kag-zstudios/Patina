@@ -509,6 +509,115 @@ native hooks at the same points instead, and popular plugins are ported to them 
 | GameActivityToggle | GameActivityToggle | A button beside Mute and Deafen that turns "Share my activity" on and off. |
 | BetterFolders | BetterFolders | An open folder's servers get a column of their own beside the server list, plus rules for when folders open and close. |
 | NoPendingCount | NoPendingCount | No count badges for incoming friend requests and message requests (each can be kept). |
+| WhoReacted | WhoReacted | Avatars of who reacted beside each reaction's count, once you've hovered it (RustCord asks Discord no more than Discord web does). |
+| MoreQuickReactions | MoreQuickReactions | More frequently used emoji in a message's hover bar than Discord's 3 (5 by default, up to 10). |
+| ReplyTimestamp | ReplyTimestamp | When the replied-to message was sent, at the start of a reply's preview line (the full date in its tooltip). |
+| PreviewMessage | PreviewMessage | An eye in the message box shows what you've written (and its pictures) as a message only you can see. Nothing is sent. |
+| BiggerStreamPreview | BiggerStreamPreview | A bigger picture in the "Streaming Now" card (you pick the size), and "View Stream Preview" in a streamer's menu opens it at full size. |
+| NoTrack | NoTrack | RustCord sends no tracking anyway. This also answers Discord's login page's tracking requests (analytics, metrics, Sentry) on your PC instead of failing them. |
+| CrashHandler | CrashHandler | If drawing the window crashes, RustCord closes its menus and dialogs, goes to Direct Messages (optional) and carries on instead of closing. A crash that comes straight back still closes it. |
+| ShowHiddenChannels | ShowHiddenChannels | Channels you can't see stay in the channel list with a lock; opening one shows what's known of it (who's in a voice channel, and who may see it where Discord still says) instead of its messages. |
+| PermissionsViewer | PermissionsViewer | "View Permissions" in a member's, a channel's and a server's menu, the server header and a member's roles in their profile: what someone may do there, and which roles or channel overrides let them. |
+| ServerInfo | ServerInfo | "Server Info" in a server's menu and header: its owner, age, boosts, member, channel, role and emoji counts, verification level and features, and which of your friends, blocked and ignored users are in it. |
+| NoTypingAnimation | NoTypingAnimation | The "… is typing…" dots stand still instead of bouncing, so the window doesn't keep redrawing while someone types. |
+| CharacterCounter | CharacterCounter | How many characters the message you're writing has, out of Discord's limit, under the message box (amber near the limit, red close to it). |
+| ImageLink | ImageLink | A message that's only a link to a picture or GIF still shows the link above it (Discord hides it). |
+| QuickMention | QuickMention | An "@" in a message's hover bar adds a mention of its author to the message box. |
+| DontRoundMyTimestamps | DontRoundMyTimestamps | Relative times count down to whole units, so 7.6 years shows "7 years ago", not "8 years ago". |
+| RevealAllSpoilers | RevealAllSpoilers | Ctrl + click on a spoiler reveals every spoiler in its message; Ctrl + Shift + click, every spoiler in the chat. |
+| MessageClickActions | MessageClickActions | Hold Backspace and click a message to delete it (yours, or anyone's where you have Manage Messages); double-click one to edit it (yours) or reply to it. |
+| QuickReply | QuickReply | Ctrl + Up / Down replies to the message before / after the one you're replying to, and Ctrl + Shift + Up / Down edits your messages the same way (past the newest, it stops). |
+| ImageFilename | ImageFilename | A picture's file name (or, if you like, its whole link) in its tooltip. |
+| BlurNSFW | BlurNSFW | Pictures and videos in age-restricted channels (or everywhere, if you like) stay blurred until you hover over them. |
+| CopyFileContents | CopyFileContents | A copy button on text file attachments (up to 1 MB) puts what's in them on the clipboard. |
+| FixImagesQuality | FixImagesQuality | Pictures in chat load losslessly and as sharp as a scaled screen can show them (up to their original resolution). |
+| HideMedia | HideMedia | "Hide Media" in a message's menu hides its attachments and embeds on your PC until you choose "Show Media" (or RustCord restarts). |
+| AlwaysAnimate | AlwaysAnimate | Animated avatars and avatar decorations play all the time, not only on hover (still never with Reduced Motion on or while RustCord isn't focused). |
+| OnePingPerDM | OnePingPerDM | Several messages in an unread direct message play the message sound once; reading it resets that. @mentions and @everyone can still play every time. |
+| VoiceChatDoubleClick | VoiceChatDoubleClick | Voice channels join on a double click instead of a single one (the one you're in still opens on a single click). |
+| VcNarrator | VcNarrator | Your system's text-to-speech says when someone joins or leaves your voice channel (your own words, if you like). Quiet in channels of more than 25 people. |
+| VolumeBooster | VolumeBooster | "User Volume" and "Stream Volume" go past 200 % (to 400 % by default, up to 1000 %). |
+| CopyUserURLs | CopyUserURLs | "Copy User URL" in a member's and a friend's menu copies their profile link. |
+| ForceOwnerCrown | ForceOwnerCrown | The owner's crown in the member list even where Discord leaves it out (a hoisted role with Administrator). |
+| AlwaysExpandRoles | AlwaysExpandRoles | A profile card lists all of someone's roles instead of three and "+N". |
+| ViewIcons | ViewIcons | Profile banners open full size when clicked; "View Avatar" in a member's menu and "View Icon" / "View Banner" in a server's (you pick the size). |
+| ShowConnections | ShowConnections | Someone's connected accounts in their profile popout, as in their full profile. |
+| MutualGroupDMs | MutualGroupDMs | A "Mutual Groups" tab in someone's full profile: the group DMs you're both in. |
+| TypingTweaks | TypingTweaks | Avatars and role colours in "… is typing…", and names instead of "Several people are typing…". |
+| PlainFolderIcon | PlainFolderIcon | A closed server folder shows a folder in its colour instead of its servers' small icons. |
+| ServerListIndicators | ServerListIndicators | How many friends are online and how many servers you're in, under Home in the server list. |
+| RoleColorEverywhere | RoleColorEverywhere | People's top role colour on their @mentions and their names in voice channels, and each role's colour on its member list heading (each can be turned off). |
+| MentionAvatars | MentionAvatars | People's avatars inside their @mentions in chat. |
+| UserVoiceShow | UserVoiceShow | A speaker beside the names of people in a voice channel, in the member list and on their messages: hover it for the channel, click it on a message to open it. |
+| CopyEmojiMarkdown | CopyEmojiMarkdown | Right-click a custom emoji in a message for "Copy Emoji Markdown" (`<:name:id>`) in the message menu. |
+| CustomIdle | CustomIdle | How many minutes away before you show as Idle (Discord's 10), or never. |
+| IgnoreActivities | IgnoreActivities | Games, Rich Presence or Spotify you pick (by type, application ID or name) stay off your status. RustCord still detects them. |
+| StreamerModeOnStream | StreamerModeOnStream | Streamer Mode turns on when you go live in a call and off when your stream ends. |
+| BetterSessions | BetterSessions | The exact time each logged-in device was last used, under Settings → My Account. |
+| ClientTheme | ClientTheme | Tints RustCord with any colour you pick, the way Discord's colour themes do (a light colour gives a light theme). Nothing is saved to your account. |
+| ReplaceGoogleSearch | ReplaceGoogleSearch | "Search with …" in the message box's right-click menu opens the selected text on the search engine you pick (DuckDuckGo, Brave, Wikipedia, your own…). RustCord itself sends nothing. |
+| SpotifyShareCommands | SpotifyShareCommands | `/track`, `/album` and `/artist` send a link to what you're listening to on Spotify (on any of your devices). |
+| SortFriendRequests | SortFriendRequests | Pending lists the newest friend requests first, and can show when each arrived. |
+| OverrideForumDefaults | OverrideForumDefaults | Forums open in the layout (List or Gallery) and sort order you pick instead of the server's; a forum's own Sort & View choice still wins. |
+| ColorSighted | ColorSighted | Status dots are plain dots again, without the shapes Discord adds for colour blindness (Idle's crescent, Do Not Disturb's bar, Offline's hole). |
+| BetterRoleDot | BetterRoleDot | Clicking the role dot beside a name (Accessibility → Role Colours) copies the role's colour, and names can keep their colour beside the dot. Optionally the dots on a profile's roles copy too. |
+| BetterRoleContext | BetterRoleContext | Right-clicking a role in a profile offers Copy colour, Edit Role (where you may manage roles) and View Role Icon. |
+| RelationshipNotifier | RelationshipNotifier | A notice (and, while RustCord isn't in front, a desktop notification) when a friend removes you, a friend request to you is withdrawn, or a server or group removes you. Removals you make aren't reported. |
+| AccountPanelServerProfile | AccountPanelServerProfile | Right-clicking your account panel (bottom left) shows your profile as the open server sees it; it can take the left click instead. |
+| ImplicitRelationships | ImplicitRelationships | An Implicit tab on the Friends page: people Discord reckons you talk to (its user affinities) who aren't on your friend list, closest first. |
+| ValidUser | ValidUser | Hovering an "@unknown-user" mention asks Discord for that person's profile (as hovering a name does ahead of a click), then shows their name and opens their profile. |
+| DirectFileDownload | DirectFileDownload | Clicking a file attachment's name asks where to save it and downloads it there, instead of opening it in the browser. |
+| VoiceDownload | VoiceDownload | A download button beside each voice message, which asks where to save it. |
+| CustomCommands | CustomCommands | Your own `name => text` commands, listed with the built-in ones when a message starts with "/"; picking one puts its text in the message box. |
+| MessageLinkEmbeds | MessageLinkEmbeds | A link to another message shows a preview of it (author, text, attachments; click where and when to jump there), for messages RustCord has already loaded: like Discord, it doesn't ask for one just to preview a link. Server, channel or user IDs can be blacklisted or whitelisted. |
+| FullSearchContext | FullSearchContext | Right-clicking a search result opens the message's menu. For a channel RustCord hasn't loaded, it offers what works from the message alone (copy, pin, delete). |
+| ShikiCodeblocks | ShikiCodeblocks | Code blocks in VS Code's Dark+ or Light+ colours (RustCord's own highlighter, no JavaScript), with the language's name above the code, a Copy button and a background opacity setting. |
+| PictureInPicture | PictureInPicture | A button in a video's controls moves it into a small window over everything, which you can drag and which keeps playing as you move between channels. |
+| BetterGifPicker | BetterGifPicker | The GIF picker opens on your Favourites instead of its home page. |
+| GifPaste | GifPaste | Picking a GIF puts its link in the message box instead of sending it at once. |
+| FavoriteEmojiFirst | FavoriteEmojiFirst | Your favourite emoji come first in the ":name" suggestions in the message box. |
+| NoServerEmojis | NoServerEmojis | The ":name" suggestions in the message box leave out server emoji (or all but this server's). The emoji picker still has them. |
+| IrcColors | IrcColors | Everyone's name gets a colour of its own, worked out from their user ID (the same colours as Vencord's), in chat and optionally the member list. |
+| MessageLatency | MessageLatency | A clock after the time of a message that took a few seconds or more to send (worked out from its nonce), with the delay in its tooltip. |
+| ViewRaw | ViewRaw | "View Raw" in a message's menu shows its text as written and its data as JSON, each with a copy button. |
+| BetterUploadButton | BetterUploadButton | A click on the message box's "+" picks files to upload straight away; a right-click opens its menu. |
+| UserMessagesPronouns | UserMessagesPronouns | People's pronouns after their name on their messages, once RustCord has their profile (it asks Discord for none just for this). |
+| AutoDNDWhilePlaying | AutoDNDWhilePlaying | Risky (off by default): while game detection finds a game running, your status changes to Do Not Disturb (or the one you pick) and back when it closes. |
+| PauseInvitesForever | PauseInvitesForever | Risky (off by default): "Pause Indefinitely" in a server's Security Actions pauses its invites with no end date (Discord's web client stops at 24 hours). |
+| NewGuildSettings | NewGuildSettings | Risky (off by default): a server you join from RustCord gets the notification settings you pick (muted, @everyone and role mentions suppressed, Show All Channels…) in one request; "Apply NewGuildSettings" in a server's menu does it for any server. |
+| SpotifyCrack | SpotifyCrack | Risky (off by default): can keep "Listening to Spotify" in your status while you're idle, which Discord's clients (and RustCord) remove. RustCord never auto-pauses Spotify in voice. Vencord's free listen-along isn't included, since it fakes Spotify Premium. |
+| Experiments | Experiments | Risky (off by default): a read-only Experiments page (Settings → RustCord) listing the Discord experiments READY assigns your account (by hash) and your bucket in each. Nothing that pretends to be Discord staff. |
+| PermissionFreeWill | PermissionFreeWill | Risky (off by default): saves channel permission changes that would lock you out of the channel (no View Channel or Manage Permissions left), which RustCord, like Discord's web client, otherwise refuses. |
+| FakeProfileThemes | FakeProfileThemes | Risky (off by default): profiles take the colours hidden in their bio as invisible text (Vencord's 3y3), and Profile Theme in the profile editor can write your colours into your bio (with "Write Colours into Bio", saved with your profile), no Nitro needed. |
+| FakeNitro | FakeNitro | Risky (off by default): emoji and stickers you can't use without Nitro (or without permission) can be picked and go out as links to their pictures (size and masked-link text configurable; APNG stickers as their still picture), and Go Live offers Nitro's resolutions and frame rates. |
+| UnsuppressEmbeds | UnsuppressEmbeds | "Unsuppress Embeds" (or "Suppress Embeds") in the message menu, on your own messages or where you may manage messages. Discord's own client never unsuppresses. |
+| ValidReply | ValidReply | Hovering a reply's "Original message was deleted" asks Discord for that one message (once, which Discord doesn't) and shows it if it's still there. |
+| StickerPaste | StickerPaste | Picking a sticker puts it in the message box (up to three; click one to take it out), and it's sent with your next message. |
+| AddAttachments | AddAttachments | "+ Add files" under the edit box adds new files to a message you're editing; they're uploaded with the edit and its attachments stay (Discord's own client can't do this). |
+| ShowTimeoutDuration | ShowTimeoutDuration | A timeout icon after the names of people timed out in a server, with how long is left beside it or in its tooltip (from the member objects Discord already sends). |
+| JumpToTop | JumpToTop | "Jump to first message" in a channel's or DM's menu opens it at its very first message; newer pages load as you scroll down, and Jump To Present goes back. |
+| UnlockedAvatarZoom | UnlockedAvatarZoom | The Edit Image dialog for a new avatar or banner zooms further in than Discord's 2× (4× unless you choose). |
+| SuperReactionTweaks | SuperReactionTweaks | The reaction picker starts on Super Reaction, and up to 20 (or any number of) super reaction bursts play at once. |
+| BetterGifAltText | BetterGifAltText | Screen readers name a GIF by its tags or file name ("cat dance GIF") instead of just "GIF". |
+| oneko | oneko | A cat that chases the pointer around the window, and naps or scratches when it catches it (oneko.js' sprites, downloaded once). |
+| petpet | petpet | `/petpet` makes a head-pat GIF of a picture (a file, a link, or someone's avatar) and adds it to your message as an upload. Delay and size can be set. |
+| ExpressionManager | ExpressionManager | Right-clicking a custom emoji or a sticker (in a message or the picker) offers Clone, which copies it into a server where you may create expressions, plus Copy and Save. Rename and Delete for those of servers you manage, and Copy / Open Sticker Link, can be turned off. |
+| VoiceMessages | VoiceMessages | "Send Voice Message" in the message box's "+" menu records from your microphone (or takes an audio file), lets you play it back with its waveform, and sends it as a voice message, the way Discord's phone app does. Optional noise suppression. |
+| OpenInApp | OpenInApp | Spotify, Steam, Epic Games, Tidal and Apple Music links open in their apps (each can be turned off); RustCord hands the system only those apps' link schemes. Short links still open in the browser. |
+| SecretRingToneEnabler | SecretRingToneEnabler | Incoming calls always ring with one of Discord's secret ringtones (or only the Snow Halation theme). Each is fetched once from Discord's asset host and kept. |
+| CustomRPC | CustomRPC | A Rich Presence of your own (name, details, state, pictures by asset key or URL, timestamps, buttons, party, type) in your status, sent like a game's. Picture URLs go to Discord to become external assets, as for games. |
+| FixSpotifyEmbeds | FixSpotifyEmbeds | Spotify's embedded player plays at the volume you choose (10 % unless you change it) instead of full blast. |
+| BetterYouTubeEmbeds | BetterYouTubeEmbeds | YouTube's embedded player without ads, and videos blocked from playing in Discord (for example by UMG) played through YouTube's privacy-enhanced embed host (youtube-nocookie.com). |
+| FriendInvites | FriendInvites | `/create friend invite`, `/view friend invites` and `/revoke friend invites` through Discord's friend invite endpoints; the answer is shown to you only, with a copy button. |
+| GreetStickerPicker | GreetStickerPicker | Right-click "Wave to …" in a new DM to pick any of Discord's greet stickers, sent as a greeting or (Greet mode: Normal Message) as a sticker message. |
+| ShowHiddenThings | ShowHiddenThings | A member's timeout (from the member objects Discord sends everyone) on the member list and their messages, and a server's paused invites, discovery, onboarding and Community in Server Info (with ServerInfo on). |
+| EditUsers | EditUsers | "Edit User" in a member's menu: a name, avatar and banner of your choosing for someone, shown on this computer only, and their nicknames ignored if you like. |
+| USRBG | USRBG | Banners from USRBG's database on profiles without one (or instead of theirs, if you pick). Downloads USRBG's list once when switched on. |
+| Dearrow | Dearrow | YouTube embeds show the titles and thumbnails DeArrow's community voted for, with a "DeArrow: on/off" button under the embed to see the original. Each video is looked up once a session. |
+| XSOverlay | XSOverlay | The notifications RustCord would give you (DMs, mentions, incoming calls; per kind, bots off by default) also go to XSOverlay on this PC, for reading in VR. |
+| MusicRichPresence | MusicRichPresence | What you're scrobbling on Last.fm (with your API key, kept in the OS credential store) or ListenBrainz (or a self-hosted instance) shows as an activity in your presence. Last.fm without a key isn't supported (Vencord reads Last.fm's web page then). |
+| ReviewDB | ReviewDB | "User Reviews" on profiles from ReviewDB: read them, write one, delete your own and report others'. Writing needs ReviewDB's token: "Authorise with ReviewDB" opens Discord's authorisation page in your browser, and you paste the token ReviewDB shows into the plugin's settings (kept in the OS credential store). |
+| Decor | Decor | Custom avatar decorations from Decor on everyone who has one. Your own profile gets a Decor picker (your decorations and the presets) once you paste Decor's token from its browser authorisation; making new decorations isn't supported. |
 
 Plugins are switched on and configured in **⚙ → Rencord Plugins**. A plugin that crashes is
 turned off instead of taking RustCord down.
@@ -585,6 +694,7 @@ are declared with `SettingDef::{bool, text, select}` and RustCord draws their UI
 - the hosts of images, link previews and media players in messages (YouTube, Spotify, Twitch,
   Tenor and so on), as Discord's own client does, and hCaptcha when Discord asks for a captcha
 - any theme URL you enter
+- any avatar or banner URL you enter in Rencord's EditUsers (fetched like any picture, without your login)
 - Spotify's Web API, for the Spotify controller and Listen Along, with the Spotify token
   Discord keeps for your connected account
 - the RustCord registry, **only if you turn on** Settings → Data & Privacy → **Show that I use
@@ -596,6 +706,31 @@ are declared with `SettingDef::{bool, text, select}` and RustCord draws their UI
   RustCord (from the Windows installer, Linux's `install.sh`, or in Applications on a Mac) asks
   for the latest release a minute after it starts and every 6 hours, unless you turn them off in
   Settings → About. It sends nothing about you or your account.
+- **Only while the Rencord plugin that needs it is on** (all are off by default), never with your
+  Discord token:
+  - usrbg.is-hardly.online (USRBG): its list of banners, downloaded once when the plugin starts,
+    and the banner pictures (from the storage that list names) of profiles you open that have
+    one. Nothing is sent about you.
+  - sponsor.ajay.app and dearrow-thumb.ajay.app (DeArrow): the ID of each YouTube video whose
+    embed is drawn (once a session per video), for its title, and its thumbnail picture.
+  - XSOverlay on this PC (127.0.0.1, its WebSocket port 42070 or UDP 42069): each notification's
+    title, text and the sender's avatar, so it shows in VR. Nothing leaves the PC.
+  - ws.audioscrobbler.com (Last.fm) or api.listenbrainz.org (ListenBrainz, or the instance you
+    enter), every 16 seconds: your scrobbler username (and, for Last.fm, your API key), to learn
+    what you're playing. The album art's address goes to Discord, which fetches it, as for
+    games' Rich Presence.
+  - manti.vendicated.dev (ReviewDB): the ID of each profile you open (at most every 5 minutes
+    per person), for its reviews; with the ReviewDB token you paste (never your Discord token),
+    the reviews you write, delete or report, and once per start a request for your ReviewDB
+    account (new reviews of you, people you blocked there).
+  - decor.fieryflames.dev and ugc.decor.fieryflames.dev (Decor): the IDs of the people whose
+    avatars are drawn (in batches, each at most every 4 hours), for their decorations, and the
+    decoration pictures; with the Decor token you paste (never your Discord token), your
+    decorations, the presets and the one you pick.
+  - raw.githubusercontent.com (GitHub), once: oneko's sprite sheet (from adryd325/oneko.js) and
+    petpet's ten hand frames (from VenPlugs/petpet), the files Vencord uses. They are kept in the
+    cache folder, and GitHub gets nothing about you or your account. A `/petpet` link is
+    downloaded from wherever it points, without your login.
 
 </details>
 
