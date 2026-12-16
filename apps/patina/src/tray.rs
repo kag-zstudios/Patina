@@ -43,7 +43,7 @@ pub enum TrayAction {
 }
 
 #[cfg(windows)]
-pub use win::{ask_others_to_quit, cloak, flash_taskbar, from_tray, has_taskbar_button, is_foreground, notify, others_running, remove, round_corners, set_badge, set_tray_state, taskbar_restarted, set_window_icons, start, start_minimized, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus, to_tray};
+pub use win::{ask_others_to_quit, cloak, flash_taskbar, from_tray, has_taskbar_button, is_foreground, notify, notify_with_picture, others_running, remove, round_corners, set_badge, set_tray_state, taskbar_restarted, set_window_icons, start, start_minimized, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus, to_tray};
 #[cfg(target_os = "linux")]
 pub use linux::{remove, start};
 
@@ -73,6 +73,8 @@ pub fn take_keyboard_focus(_: isize) {}
 pub fn set_window_icons(_: isize) {}
 #[cfg(not(windows))]
 pub fn notify(_: &str, _: &str) {}
+#[cfg(not(windows))]
+pub fn notify_with_picture(_: &str, _: &str, _: Option<&[u8]>) {}
 #[cfg(not(windows))]
 pub fn flash_taskbar(_: isize) {}
 #[cfg(not(windows))]
@@ -349,7 +351,7 @@ mod win {
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_NOSOUND, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const WM_TRAY: u32 = WM_APP + 1;
@@ -456,14 +458,32 @@ mod win {
     /// A Windows notification from the tray icon (silent: Patina plays its
     /// own sound). Clicking it sends [`TrayAction::Notification`].
     pub fn notify(title: &str, text: &str) {
+        notify_with_picture(title, text, None);
+    }
+
+    /// The last notification's picture: kept until the next one replaces it.
+    static BALLOON_ICON: AtomicIsize = AtomicIsize::new(0);
+
+    /// [`notify`] with a picture (an encoded image: the sender's avatar),
+    /// drawn round as Discord's notifications show it; without one (or one
+    /// that won't decode), Patina's icon.
+    pub fn notify_with_picture(title: &str, text: &str, picture: Option<&[u8]>) {
         let h = TRAY_HWND.load(Ordering::Acquire);
         if h == 0 {
             return;
         }
+        // The balloon's big icon: 32 px at 100 %.
+        // SAFETY: a plain system metric.
+        let n = unsafe { GetSystemMetrics(SM_CXICON) }.clamp(32, 128) as usize;
+        let icon = picture.and_then(|p| round_picture(p, n)).map_or(std::ptr::null_mut(), |cv| unsafe { cv.icon() });
         unsafe {
             let mut nid = icon_data(h as HWND);
             nid.uFlags = NIF_INFO;
             nid.dwInfoFlags = NIIF_USER | NIIF_NOSOUND;
+            if !icon.is_null() {
+                nid.hBalloonIcon = icon;
+                nid.dwInfoFlags |= NIIF_LARGE_ICON;
+            }
             let put = |text: &str, out: &mut [u16]| {
                 let max = out.len() - 1;
                 for (i, c) in text.encode_utf16().take(max).enumerate() {
@@ -474,7 +494,27 @@ mod win {
             // An empty text would remove the notification instead of showing it.
             put(if text.is_empty() { " " } else { text }, &mut nid.szInfo);
             Shell_NotifyIconW(NIM_MODIFY, &nid);
+            let old = BALLOON_ICON.swap(icon as isize, Ordering::AcqRel);
+            if old != 0 {
+                DestroyIcon(old as HICON);
+            }
         }
+    }
+
+    /// `picture` decoded, scaled to `n` px and cut round, as an icon canvas.
+    fn round_picture(picture: &[u8], n: usize) -> Option<Canvas> {
+        let img = image::load_from_memory(picture).ok()?.resize_exact(n as u32, n as u32, image::imageops::FilterType::Triangle).to_rgba8();
+        let mut cv = Canvas::new(n);
+        let c = (n as f32 - 1.0) / 2.0;
+        let edge = circle(c, c, n as f32 / 2.0);
+        for (x, y, p) in img.enumerate_pixels() {
+            let [r, g, b, a] = p.0;
+            let a = a as f32 / 255.0 * (0.5 - edge(x as f32, y as f32)).clamp(0.0, 1.0);
+            if a > 0.0 {
+                cv.put(x as usize, y as usize, [r, g, b], a);
+            }
+        }
+        Some(cv)
     }
 
     /// Windows' "Animation effects" (Settings → Accessibility → Visual effects).

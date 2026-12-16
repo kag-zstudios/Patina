@@ -756,6 +756,14 @@ impl Http {
     /// The page of messages just after `after` (oldest first in time, newest
     /// first in the answer): `after` 0 is a channel's very first messages
     /// (the JumpToTop plugin), then each next page down. Paced like older pages.
+    /// The page of messages around `around` (it included, if it still
+    /// exists): how Discord opens a message far back in a channel.
+    pub async fn messages_around(&self, channel: Id, around: Id, limit: u8) -> Result<Vec<Message>> {
+        let held = ratelimit::history_page().await;
+        let path = format!("/channels/{channel}/messages?around={around}&limit={limit}");
+        Ok(serde_json::from_value(self.send_json(Method::GET, &path, None, &[], held).await?)?)
+    }
+
     pub async fn messages_after(&self, channel: Id, after: Id, limit: u8) -> Result<Vec<Message>> {
         let held = ratelimit::history_page().await;
         let path = format!("/channels/{channel}/messages?after={after}&limit={limit}");
@@ -782,6 +790,11 @@ impl Http {
         if let (Some(voice), Some(first)) = (&msg.voice, attachments.first_mut()) {
             first["duration_secs"] = json!(voice.duration_secs);
             first["waveform"] = json!(voice.waveform);
+        }
+        for (a, d) in attachments.iter_mut().zip(&msg.descriptions) {
+            if let Some(d) = d.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+                a["description"] = json!(d);
+            }
         }
         payload["attachments"] = Value::Array(attachments);
         Ok(serde_json::from_value(self.request(Method::POST, path, Some(payload)).await?)?)
@@ -982,13 +995,20 @@ impl Http {
         Ok(())
     }
 
-    /// A post's notification level (0 all messages, 1 @mentions, 2 nothing)
-    /// and, when `mute` is set, for how long it is muted (seconds).
-    pub async fn set_thread_notifications(&self, thread: Id, level: u8, mute: Option<u32>) -> Result<()> {
-        let mut body = json!({ "notification_level": level });
-        if let Some(seconds) = mute {
-            body["mute_config"] = json!({ "mute_duration": seconds, "selection_method": 1 });
-        }
+    /// A thread's notification setting, as Discord's client sends it: thread
+    /// member flags (2 all messages, 4 only @mentions, 8 nothing).
+    pub async fn set_thread_notify(&self, thread: Id, flags: u64) -> Result<()> {
+        self.request(Method::PATCH, &format!("/channels/{thread}/thread-members/@me/settings"), Some(json!({ "flags": flags }))).await?;
+        Ok(())
+    }
+
+    /// Mute a thread for `secs` seconds (-1: until unmuted) ending at `end`
+    /// (RFC 3339; none for -1), or unmute it (None).
+    pub async fn mute_thread(&self, thread: Id, mute: Option<(i64, Option<String>)>) -> Result<()> {
+        let body = match mute {
+            None => json!({ "muted": false }),
+            Some((secs, end)) => json!({ "muted": true, "mute_config": { "selected_time_window": secs, "end_time": end } }),
+        };
         self.request(Method::PATCH, &format!("/channels/{thread}/thread-members/@me/settings"), Some(body)).await?;
         Ok(())
     }

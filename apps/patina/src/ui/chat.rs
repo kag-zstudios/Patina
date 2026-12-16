@@ -119,6 +119,16 @@ pub enum UiAction {
     LoadNewer(Id),
     /// The "Jump To Present" bar (from far up the history too).
     JumpToPresent(Id),
+    /// A forum post's bar: Follow (true) or Unfollow.
+    FollowPost { post: Id, on: bool },
+    /// A forum post's bar: copy the post's link.
+    CopyPostLink(Id),
+    /// An invite link in a message: look the invite up for its card.
+    FetchInvite(String),
+    /// An invite card's "Join" (or "Joined": open the server).
+    JoinInvite { code: String, guild: Id },
+    /// "Publish" in an announcement channel: Discord's question first.
+    Publish { channel: Id, msg: Id },
 }
 
 /// The message the chat should scroll to next frame (egui temp data per channel).
@@ -756,7 +766,7 @@ pub(super) fn media_alt(description: Option<&str>, gif: bool) -> &str {
 /// the background; the row draws them once there). Not GIFs, which play
 /// from their own file, nor spoilers.
 fn decode_ahead(ctx: &egui::Context, m: &Message, max_w: f32, sharp: Option<f32>) {
-    for a in m.attachments.iter().filter(|a| a.is_image() && !is_gif_attachment(a) && !a.filename.starts_with("SPOILER_")) {
+    for a in m.attachments.iter().filter(|a| a.is_image() && !is_gif_attachment(a) && !a.is_spoiler() && !a.is_explicit()) {
         let (url, _) = attachment_picture(a, max_w, sharp);
         if url.starts_with("https://") {
             let _ = ctx.try_load_image(&url, egui::load::SizeHint::default());
@@ -921,7 +931,15 @@ fn menu_separator(ui: &mut Ui, t: &crate::style::Theme) {
 
 /// A pending upload: preview, name, size and a trash button that overhangs
 /// the top-right corner (Serein's design).
-fn upload_tile(ui: &mut Ui, t: &crate::style::Theme, u: &crate::features::PendingUpload) -> bool {
+/// What was clicked on an upload's tile (Discord's action bar on it).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TileAct {
+    Spoiler,
+    Edit,
+    Remove,
+}
+
+fn upload_tile(ui: &mut Ui, t: &crate::style::Theme, u: &crate::features::PendingUpload) -> Option<TileAct> {
     let (rect, _) = ui.allocate_exact_size(vec2(176.0, 168.0), Sense::hover());
     ui.painter().rect(rect, 8.0, t.bg_secondary, Stroke::new(1.0_f32, t.bg_tertiary));
     let preview = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(160.0, 108.0));
@@ -938,7 +956,16 @@ fn upload_tile(ui: &mut Ui, t: &crate::style::Theme, u: &crate::features::Pendin
         );
     } else {
         ui.painter().rect_filled(preview, 4.0, t.bg_secondary_alt);
-        ui.painter().text(preview.center(), Align2::CENTER_CENTER, icon::FILE, icon_font(48.0), t.text_muted);
+        let icon = Rect::from_center_size(preview.center(), vec2(36.0, 48.0));
+        super::file_icons::paint(ui, icon, super::file_icons::file_kind(&u.name, None));
+    }
+    if u.spoiler {
+        // Covered as it will be in the chat, under Discord's "SPOILER" tag.
+        ui.painter().rect_filled(preview, 4.0, spoiler_colors(t).0);
+        let g = ui.painter().layout_no_wrap("SPOILER".into(), FontId::new(12.0, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::WHITE);
+        let pill = Rect::from_center_size(preview.center(), g.size() + vec2(16.0, 10.0));
+        ui.painter().rect_filled(pill, 20.0, Color32::from_black_alpha(153));
+        ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
     }
     let painter = ui.painter_at(rect.shrink(8.0));
     painter.text(
@@ -955,12 +982,32 @@ fn upload_tile(ui: &mut Ui, t: &crate::style::Theme, u: &crate::features::Pendin
         FontId::proportional(12.0),
         t.text_muted,
     );
-    let trash = Rect::from_min_size(pos2(rect.right() - 26.0, rect.top() - 10.0), vec2(36.0, 36.0));
-    let resp = ui.interact(trash, egui::Id::new(("upload_trash", &u.uri)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hovered = resp.hovered();
-    ui.painter().rect(trash, 6.0, if hovered { t.danger } else { t.bg_primary }, Stroke::new(1.0_f32, t.bg_tertiary));
-    ui.painter().text(trash.center(), Align2::CENTER_CENTER, icon::DELETE, icon_font(16.0), if hovered { Color32::WHITE } else { t.danger });
-    resp.on_hover_text(crate::i18n::tr("Remove attachment")).clicked()
+    // Discord's action bar over the tile's corner: Spoiler, Modify, Remove.
+    let bar = Rect::from_min_size(pos2(rect.right() - 98.0, rect.top() - 10.0), vec2(108.0, 36.0));
+    ui.painter().rect(bar, 6.0, t.bg_primary, Stroke::new(1.0_f32, t.bg_tertiary));
+    let mut act = None;
+    let buttons = [
+        (TileAct::Spoiler, if u.spoiler { icon::EYE_SLASH } else { icon::EYE }, "Spoiler Attachment"),
+        (TileAct::Edit, icon::EDIT, "Modify Attachment"),
+        (TileAct::Remove, icon::DELETE, "Remove Attachment"),
+    ];
+    for (i, (what, glyph, tip)) in buttons.into_iter().enumerate() {
+        let r = Rect::from_min_size(bar.min + vec2(2.0 + i as f32 * 34.67, 2.0), vec2(32.0, 32.0));
+        let resp = ui.interact(r, egui::Id::new(("upload_tile", &u.uri, i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hovered = resp.hovered();
+        let (fill, colour) = match what {
+            TileAct::Remove if hovered => (t.danger, Color32::WHITE),
+            TileAct::Remove => (Color32::TRANSPARENT, t.danger),
+            TileAct::Spoiler if u.spoiler => (if hovered { t.bg_hover } else { Color32::TRANSPARENT }, t.interactive_active),
+            _ => (if hovered { t.bg_hover } else { Color32::TRANSPARENT }, if hovered { t.interactive_hover } else { t.interactive_normal }),
+        };
+        ui.painter().rect_filled(r, 4.0, fill);
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, icon_font(18.0), colour);
+        if resp.on_hover_text(crate::i18n::tr(tip)).clicked() {
+            act = Some(what);
+        }
+    }
+    act
 }
 
 impl Patina {
@@ -1251,15 +1298,7 @@ impl Patina {
             self.search_suggest_ui(ui.ctx(), bar, ch, search_id, key_pick);
         }
         if do_search {
-            let query = self.search_input.trim().to_string();
-            match self.search_query(ch, &query) {
-                Ok(filters) => {
-                    self.search = Some((query.clone(), None));
-                    self.backend.send(crate::backend::Command::Search { guild: channel.guild_id, channel: ch, query, filters });
-                }
-                // A name or date it couldn't make out: said in the results panel.
-                Err(e) => self.search = Some((query, Some(Err(e)))),
-            }
+            self.run_search(ch);
         }
         // Member list / DM profile: under the header, right of the chat and composer.
         self.chat_side_panel(ui);
@@ -1332,10 +1371,18 @@ impl Patina {
                     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
                     ui.painter().rect(rect, 8.0, t.input_bg, Stroke::new(1.0_f32, t.border_subtle));
                     let lurking = channel.guild_id.is_some_and(|g| self.store.lurking.contains(&g));
+                    // (A locked forum post: Discord's own words for it.)
+                    let locked_post = self.store.locked_out(&channel) && self.is_forum_post(&channel);
                     ui.painter().text(
                         pos2(rect.left() + 16.0, rect.center().y),
                         Align2::LEFT_CENTER,
-                        crate::i18n::tr(if lurking { "You are in preview mode. Join this server to talk." } else { "You do not have permission to send messages in this channel." }),
+                        crate::i18n::tr(if lurking {
+                            "You are in preview mode. Join this server to talk."
+                        } else if locked_post {
+                            "This post has been locked. Only moderators can send messages."
+                        } else {
+                            "You do not have permission to send messages in this channel."
+                        }),
                         egui::FontId::proportional(15.0),
                         t.text_muted,
                     );
@@ -1423,6 +1470,19 @@ impl Patina {
                     super::gray_text(ui, true);
                     self.composer(ui, ch, &channel, &name);
                     super::gray_text(ui, false);
+                });
+        } else if self.store.locked_out(&channel) && self.is_forum_post(&channel) {
+            // A locked forum post opened beside its forum: Discord's notice
+            // in the message box's place.
+            TopBottomPanel::bottom("vc_chat_locked")
+                .show_separator_line(false)
+                .frame(Frame::none().fill(t.page(t.bg_primary)).inner_margin(Margin { left: 10.0, right: 10.0, top: 2.0, bottom: 8.0 }))
+                .show_inside(ui, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
+                    ui.painter().rect(rect, 8.0, t.input_bg, Stroke::new(1.0_f32, t.border_subtle));
+                    let text = crate::i18n::tr("This post has been locked. Only moderators can send messages.");
+                    let g = ui.painter().layout(text.to_string(), egui::FontId::proportional(15.0), t.text_muted, rect.width() - 32.0);
+                    ui.painter().galley(pos2(rect.left() + 16.0, rect.center().y - g.size().y / 2.0), g, t.text_muted);
                 });
         }
         CentralPanel::default().frame(Frame::none().fill(t.page(t.bg_primary))).show_inside(ui, |ui| {
@@ -1559,6 +1619,17 @@ impl Patina {
                 }
             }
             UiAction::LoadStickerPacks => self.api_get_once("sticker-packs", "/sticker-packs"),
+            UiAction::FollowPost { post, on } => {
+                self.backend.send(crate::backend::Command::ForumPost { post, kind: crate::backend::ForumPostKind::Followed(on) });
+            }
+            UiAction::CopyPostLink(post) => self.copy_post_link(post),
+            UiAction::Publish { channel, msg } => self.ask_publish(channel, msg),
+            UiAction::FetchInvite(code) => self.api_get_once(&super::invite_card::tag(&code), super::invite_card::path(&code)),
+            UiAction::JoinInvite { guild, .. } if self.store.guilds.contains_key(&guild) => self.select_guild(Some(guild)),
+            UiAction::JoinInvite { code, .. } => {
+                let request = crate::features::AddServerRequest::Join { input: format!("https://discord.gg/{code}"), code, session: self.gateway_session.clone() };
+                self.backend.send(crate::backend::Command::AddServer { request, captcha: None });
+            }
             UiAction::JumpToNew(ch) => {
                 let Some(n) = self.new_since.filter(|n| n.channel == ch) else { return };
                 self.new_since = Some(crate::app::NewSince { bar: false, ..n });
@@ -1983,6 +2054,22 @@ impl Patina {
         }
     }
 
+    /// Discord's "OP" tag after the name of a forum post's owner, on each
+    /// of their messages in the post.
+    fn op_badge(&self, ui: &mut Ui, m: &Message) {
+        let Some(post) = self.store.channels.get(&m.channel_id) else { return };
+        if post.owner_id != Some(m.author.id) || !self.is_forum_post(post) {
+            return;
+        }
+        Frame::none()
+            .fill(self.theme.accent)
+            .rounding(4.0)
+            .inner_margin(Margin::symmetric(4.0, 1.0))
+            .show(ui, |ui| ui.label(bold(crate::i18n::tr("OP")).size(10.0).color(Color32::WHITE)))
+            .response
+            .on_hover_text(crate::i18n::tr("Original Poster"));
+    }
+
     /// Whether `channel` is a post in a forum (or media) channel.
     pub(super) fn is_forum_post(&self, channel: &Channel) -> bool {
         channel_kind::is_thread(channel.kind) && channel.parent_id.and_then(|p| self.store.channels.get(&p)).is_some_and(|p| channel_kind::is_forum(p.kind))
@@ -2012,7 +2099,7 @@ impl Patina {
                         (name.to_string(), crate::i18n::trf("Welcome to the beginning of the {name} group.", &[("name", &name)]))
                     }
                     // A forum post: Discord's speech bubble and the post's
-                    // title, nothing under it (the first message follows).
+                    // title, only its tags under it (the first message follows).
                     k if channel_kind::is_thread(k) && self.is_forum_post(channel) => {
                         let (rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
                         ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon::MESSAGE, crate::style::icon_font(40.0), t.interactive_normal);
@@ -2040,6 +2127,10 @@ impl Patina {
                 ui.label(bold(title).size(32.0).color(t.header_primary));
                 if !subtitle.is_empty() {
                     ui.label(RichText::new(subtitle).size(text_px()).color(t.header_secondary));
+                }
+                // A forum post's tags under its title, as Discord shows them.
+                if let Some(forum) = channel.parent_id.and_then(|p| self.store.channels.get(&p)).filter(|_| self.is_forum_post(channel)) {
+                    super::forum::post_tags(ui, t, forum, channel);
                 }
             });
         });
@@ -2078,6 +2169,9 @@ impl Patina {
         let relationships = &self.store.relationships;
         let hidden = |m: &Message| hide.is_some_and(|ignored_too| relationships.get(&m.author.id).is_some_and(|r| r.kind == 2 || (ignored_too && r.user_ignored)));
         let first_new = new_since.and_then(|n| cm.list.iter().find(|m| m.id > n.last_read && Some(m.author.id) != me && !hidden(m)).map(|m| m.id));
+        // Without it, Discord's way: each run of them folds into one "N
+        // blocked messages" row until it's opened (see `blocked`).
+        let blocked_runs = if hide.is_none() { super::blocked::blocked_runs(&cm.list, |m| relationships.get(&m.author.id).is_some_and(|r| r.kind == 2)) } else { HashMap::new() };
         let anchor_id = egui::Id::new(("message_anchor", ch.0));
         // A jump (reply, new-messages bar) or putting the chat back where you
         // were: egui's stick-to-bottom would undo the scroll, so it's off for
@@ -2247,10 +2341,25 @@ impl Patina {
                 });
                 let mut moving = false;
                 self.picture_w.set(0.0);
+                // A forum post's first message (its id is the post's) gets
+                // Discord's Follow / Copy Link bar under it.
+                let post_bar = |ui: &mut Ui, m: &Message, actions: &mut Vec<UiAction>| {
+                    if m.id == ch && self.is_forum_post(channel) {
+                        self.forum_post_bar(ui, channel, actions);
+                    }
+                };
                 for (m, gone_look) in rows {
                     if hidden(m) {
                         continue;
                     }
+                    // A blocked run: its first message carries the row, the
+                    // rest show only while it's open.
+                    let blocked = blocked_runs.get(&m.id).map(|&(head, n)| (head, n, super::blocked::is_open(ui.ctx(), head)));
+                    if blocked.is_some_and(|(head, _, open)| !open && head != m.id) {
+                        continue;
+                    }
+                    let folded = blocked.is_some_and(|(_, _, open)| !open);
+                    let bar = blocked.filter(|(head, ..)| *head == m.id);
                     let day = local_day(&m.timestamp);
                     let new_day = prev.map(|p| local_day(&p.timestamp)) != Some(day);
                     let unread_here = marker == Some(m.id);
@@ -2326,7 +2435,13 @@ impl Patina {
                         if dated {
                             self.divider(&mut row, &date(), unread_here);
                         }
-                        self.message_row(&mut row, m, grouped, me, prev_toolbar, editing, actions);
+                        if let Some((head, n, open)) = bar {
+                            self.blocked_bar(&mut row, head, n, open);
+                        }
+                        if !folded {
+                            self.message_row(&mut row, m, grouped, me, prev_toolbar, editing, actions);
+                        }
+                        post_bar(&mut row, m, actions);
                         if unread_here && !dated {
                             new_line(&row, start + 8.0);
                         }
@@ -2339,7 +2454,13 @@ impl Patina {
                         if dated {
                             self.divider(ui, &date(), unread_here);
                         }
-                        self.message_row(ui, m, grouped, me, prev_toolbar, editing, actions);
+                        if let Some((head, n, open)) = bar {
+                            self.blocked_bar(ui, head, n, open);
+                        }
+                        if !folded {
+                            self.message_row(ui, m, grouped, me, prev_toolbar, editing, actions);
+                        }
+                        post_bar(ui, m, actions);
                         if unread_here && !dated {
                             // Discord's NEW line sits in the gap above the group.
                             new_line(ui, start + 8.0);
@@ -2690,6 +2811,7 @@ impl Patina {
             Reply,
             Forward,
             Edit,
+            Publish,
             Mention,
             More,
         }
@@ -2706,6 +2828,9 @@ impl Patina {
             tools.push(Tool::Forward);
             if Some(m.author.id) == me && editable(m) {
                 tools.push(Tool::Edit);
+            }
+            if self.can_publish(m) {
+                tools.push(Tool::Publish);
             }
             if self.plugins.enabled(plugins::plugins::quick_mention::ID).is_some() {
                 tools.push(Tool::Mention);
@@ -2766,6 +2891,10 @@ impl Patina {
                     glyph(icon::EDIT);
                     ("Edit", UiAction::StartEdit { channel: m.channel_id, msg: m.id })
                 }
+                Tool::Publish => {
+                    glyph(icon::ANNOUNCEMENT);
+                    ("Publish", UiAction::Publish { channel: m.channel_id, msg: m.id })
+                }
                 Tool::Mention => {
                     let c = if r.hovered() { t.interactive_hover } else { t.interactive_normal };
                     ui.painter().text(cell.center(), Align2::CENTER_CENTER, "@", FontId::new(18.0, egui::FontFamily::Name(crate::style::BOLD.into())), c);
@@ -2791,7 +2920,7 @@ impl Patina {
         for m in list.iter().filter(|m| whole_chat || m.id == id || m.attachments.iter().any(|a| a.id == id)) {
             let text = (0..plugins::plugins::reveal_all_spoilers::text_spoilers(&m.content)).map(|k| (m.id, k));
             let embeds = (0..m.embeds.len()).map(|i| (m.id, super::embeds::SPOILER_KEY + i));
-            let attachments = m.attachments.iter().filter(|a| a.filename.starts_with("SPOILER_")).map(|a| (a.id, 0));
+            let attachments = m.attachments.iter().filter(|a| a.is_spoiler()).map(|a| (a.id, 0));
             self.revealed.extend(text.chain(embeds).chain(attachments));
         }
     }
@@ -3074,7 +3203,7 @@ impl Patina {
         let mosaic: Vec<Vec<usize>> = {
             let eligible = |a: &Attachment| {
                 let video = crate::video_player::is_video(&a.filename, a.content_type.as_deref()) && a.width.is_some();
-                (video || a.is_image()) && !(a.filename.starts_with("SPOILER_") && !self.spoiler_shown((a.id, 0)))
+                (video || a.is_image()) && self.media_cover(a).is_none()
             };
             let mut runs = Vec::new();
             let mut run: Vec<usize> = Vec::new();
@@ -3110,15 +3239,18 @@ impl Patina {
             }
             let video = crate::video_player::is_video(&a.filename, a.content_type.as_deref()) && a.width.is_some();
             let proxy = if a.proxy_url.is_empty() { &a.url } else { &a.proxy_url };
-            if (video || a.is_image()) && a.filename.starts_with("SPOILER_") && !self.spoiler_shown((a.id, 0)) {
-                // Discord blurs it under a "SPOILER" tag until clicked.
+            if let Some(explicit) = (video || a.is_image()).then(|| self.media_cover(a)).flatten() {
+                // Discord blurs it under a "SPOILER" tag until clicked (and
+                // media it flagged as explicit under its "Explicit Content"
+                // one).
                 let (w, h) = fit(a.width.unwrap_or(550) as f32, a.height.unwrap_or(350) as f32, max_w, 350.0);
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                 ui.painter().rect_filled(rect, 8.0, spoiler_colors(t).0);
                 if proxy.contains("discordapp.") {
                     egui::Image::new(super::embeds::blurred(proxy)).rounding(8.0).paint_at(ui, rect);
                 }
-                let g = ui.painter().layout_no_wrap("SPOILER".into(), FontId::new(15.0, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::WHITE);
+                let label = if explicit { crate::i18n::tr("Sensitive Content").to_string() } else { "SPOILER".into() };
+                let g = ui.painter().layout_no_wrap(label, FontId::new(15.0, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::WHITE);
                 let pill = Rect::from_center_size(rect.center(), g.size() + vec2(24.0, 16.0));
                 ui.painter().rect_filled(pill, 20.0, Color32::from_black_alpha(if resp.hovered() { 230 } else { 153 }));
                 ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
@@ -3203,7 +3335,7 @@ impl Patina {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let (r, _) = ui.allocate_exact_size(vec2(30.0, 40.0), Sense::hover());
-                            ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::FILE, icon_font(32.0), t.interactive_normal);
+                            super::file_icons::paint(ui, r, super::file_icons::file_kind(&a.filename, a.content_type.as_deref()));
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 let name = RichText::new(&a.filename).size(16.0).color(t.text_link);
@@ -3217,6 +3349,13 @@ impl Patina {
                                 ui.label(RichText::new(human_size(a.size)).size(12.0).color(t.text_muted));
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                // Discord's download button, at the card's right.
+                                let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                                let colour = if resp.hovered() { t.interactive_hover } else { t.interactive_normal };
+                                ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::DOWNLOAD, icon_font(20.0), colour);
+                                if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Download")).clicked() {
+                                    crate::file_save::save(ui.ctx(), &a.url, &a.filename);
+                                }
                                 if text_file {
                                     let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                                     let colour = if resp.hovered() { t.interactive_hover } else { t.interactive_normal };
@@ -3931,6 +4070,19 @@ fn role_open_id() -> egui::Id {
             }
     }
 
+    /// What a picture or video is hidden under until clicked: a spoiler
+    /// (false) or, flagged by Discord as explicit, its sensitive-media cover
+    /// (true; Accessibility's "always show spoilers" doesn't lift that one).
+    pub(super) fn media_cover(&self, a: &Attachment) -> Option<bool> {
+        if a.is_spoiler() && !self.spoiler_shown((a.id, 0)) {
+            Some(false)
+        } else if a.is_explicit() && !self.revealed.contains(&(a.id, 0)) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
     /// The author's role colour as a dot beside the name (Accessibility →
     /// Role Colours → "Show role colours next to names"). With the plugins'
     /// BetterRoleDot, clicking it copies the colour.
@@ -4196,6 +4348,7 @@ fn role_open_id() -> egui::Id {
                 self.role_dot(ui, m);
                 self.timeout_badge(ui, m);
                 super::bot_badge(ui, t, &m.author);
+                self.op_badge(ui, m);
                 if self.plugins.enabled("PlatformIndicators").is_some_and(|e| e.settings.bool("messages")) {
                     if let Some(cs) = self.store.client_status_of(m.author.id) {
                         super::platform_indicators_ui(ui, cs);
@@ -4444,6 +4597,7 @@ fn role_open_id() -> egui::Id {
                         }
                         self.timeout_badge(ui, m);
                         super::bot_badge(ui, t, &m.author);
+                        self.op_badge(ui, m);
                         if self.plugins.enabled("PlatformIndicators").is_some_and(|e| e.settings.bool("messages")) {
                             if let Some(cs) = self.store.client_status_of(m.author.id) {
                                 super::platform_indicators_ui(ui, cs);
@@ -4859,6 +5013,16 @@ fn role_open_id() -> egui::Id {
                                 self.render_markdown(ui, m, &s.content, t.text_normal, false, actions);
                             }
                             self.attachments_ui(ui, m.channel_id, &s.attachments, actions);
+                            // Its link previews and bot embeds, under the forward's own
+                            // id (a forward has none of its own).
+                            if !s.embeds.is_empty() {
+                                let mut view = (**s).clone();
+                                view.id = m.id;
+                                view.channel_id = m.channel_id;
+                                view.guild_id = m.guild_id;
+                                view.message_reference = m.message_reference.clone();
+                                self.embeds_ui(ui, &view, actions);
+                            }
                             // Discord's footer: the origin server's icon and
                             // name (the channel's, off a server), the time, and
                             // a chevron when the original can be opened.
@@ -5001,6 +5165,9 @@ fn role_open_id() -> egui::Id {
 
         // Embeds (a poll result's data embed is drawn as its card instead).
         self.embeds_ui(ui, m, actions);
+
+        // Server invites linked in the text: Discord's invite cards.
+        self.invite_cards(ui, m, actions);
 
         // Buttons, select menus and Components V2 layout.
         self.components_ui(ui, m, &m.components, actions);
@@ -5741,7 +5908,8 @@ fn role_open_id() -> egui::Id {
             self.ctx.include_bytes(u.uri.clone(), egui::load::Bytes::Shared(bytes.clone()));
             attachments.push(Attachment {
                 id: Id(i as u64),
-                filename: u.name.clone(),
+                filename: u.send_name(),
+                description: Some(u.description.clone()).filter(|d| !d.trim().is_empty()),
                 url: u.uri.clone(),
                 proxy_url: u.uri.clone(),
                 content_type: mime,
@@ -5950,6 +6118,7 @@ fn role_open_id() -> egui::Id {
             && !self.compose.command.as_ref().is_some_and(|d| d.channel == ch);
         let mut preview = false;
         let (mut plus, mut emoji_at, mut remove, mut gif_at) = (None, None, None, None);
+        let mut tile_act: Option<(usize, TileAct)> = None;
         // The BetterUploadButton plugin: a click on "+" uploads, a right-click opens its menu.
         let direct_upload = self.plugins.enabled(plugins::plugins::better_upload_button::ID).is_some();
         let mut upload = None;
@@ -6001,8 +6170,10 @@ fn role_open_id() -> egui::Id {
                                 ui.spacing_mut().item_spacing.x = 16.0;
                                 ui.add_space(12.0);
                                 for (i, u) in list.iter().enumerate() {
-                                    if upload_tile(ui, &t, u) {
-                                        remove = Some(i);
+                                    match upload_tile(ui, &t, u) {
+                                        Some(TileAct::Remove) => remove = Some(i),
+                                        Some(act) => tile_act = Some((i, act)),
+                                        None => {}
                                     }
                                 }
                             });
@@ -6292,10 +6463,11 @@ fn role_open_id() -> egui::Id {
         if resp.changed() && !draft.trim().is_empty() {
             self.maybe_send_typing(ch);
         }
-        // Typing the closing ':' of :name: turns it into the emoji right away.
+        // Typing the closing ':' of :name: turns it into the emoji right away
+        // (and a space after an emoticon like ":)").
         if let Some(cursor) = typed_colon {
             let count = draft.chars().count();
-            if cursor > 0 && draft.chars().nth(cursor - 1) == Some(':') {
+            if cursor > 0 && draft.chars().nth(cursor - 1).is_some_and(|c| c == ':' || c == ' ') {
                 let expanded = self.expand_shortcodes(&draft, ch);
                 if expanded != draft {
                     let new_cursor = (cursor + expanded.chars().count()).saturating_sub(count);
@@ -6337,6 +6509,16 @@ fn role_open_id() -> egui::Id {
         if let Some(i) = remove {
             self.remove_upload(ch, i);
         }
+        match tile_act {
+            Some((i, TileAct::Spoiler)) => {
+                if let Some(u) = self.uploads.get_mut(&ch).and_then(|l| l.get_mut(i)) {
+                    u.spoiler = !u.spoiler;
+                }
+            }
+            Some((i, TileAct::Edit)) => super::upload_edit::open(&self.ctx, ch, i, self.uploads.get(&ch).and_then(|l| l.get(i))),
+            _ => {}
+        }
+        self.upload_edit_ui(ch);
         if let Some(r) = plus {
             self.toggle_plus_menu(ch, r);
         }
@@ -6652,6 +6834,7 @@ fn role_open_id() -> egui::Id {
         for (text, error) in crate::media_copy::poll(ctx).into_iter().chain(crate::file_save::poll()) {
             self.toast(text, error);
         }
+        self.publish_confirm_ui(ctx);
         let Some(cm) = self.context_menu else { return };
         let media = super::menu_media(ctx);
         // A right-clicked link (not the picture's own, which has its rows).
@@ -6722,6 +6905,7 @@ fn role_open_id() -> egui::Id {
             CreateThread,
             CopyText,
             Reactions,
+            Publish,
             Pin,
             MarkUnread,
             CopyLink,
@@ -6815,6 +6999,9 @@ fn role_open_id() -> egui::Id {
                         }
                         if menu_row(ui, &t, icon::COPY, "Copy Text", false, false).clicked() {
                             choice = Some(Choice::CopyText);
+                        }
+                        if loaded && self.can_publish(&m) && menu_row(ui, &t, icon::ANNOUNCEMENT, "Publish", false, false).clicked() {
+                            choice = Some(Choice::Publish);
                         }
                         if live {
                             let (glyph, label) = if m.pinned { (icon::UNPIN, "Unpin Message") } else { (icon::PIN, "Pin Message") };
@@ -7018,6 +7205,7 @@ fn role_open_id() -> egui::Id {
                 Choice::CopyText => ctx.copy_text(m.content.clone()),
                 Choice::Reactions => self.open_reactions(c, id, None),
                 Choice::Pin => self.ask_pin(m.clone(), !m.pinned),
+                Choice::Publish => self.ask_publish(c, id),
                 Choice::MarkUnread => self.mark_unread(c, id),
                 Choice::CopyLink if !loaded => {
                     ctx.copy_text(m.link());

@@ -430,6 +430,9 @@ pub struct Store {
     pub channel_mute_until: HashMap<Id, String>,
     /// Threads you are a member of (Discord lists these under their channel).
     pub joined_threads: HashSet<Id>,
+    /// Your notification settings in those threads (their thread member
+    /// objects), when Discord sent them.
+    pub thread_notify: HashMap<Id, ThreadNotify>,
     /// DMs pinned to the top of the list. Discord keeps this as the FAVORITED flag
     /// (2048) of the DM's channel override in the private ("@me") notification settings.
     pub pinned_dms: HashSet<Id>,
@@ -664,6 +667,41 @@ fn plain_voice_status(text: &str) -> String {
 }
 
 /// A timed mute whose end time (RFC 3339, from Discord) has passed.
+/// Your settings in a thread you're in, from its thread member object.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThreadNotify {
+    /// Discord's thread member flags: 2 all messages, 4 only @mentions,
+    /// 8 nothing (none of them: the channel's level applies).
+    pub flags: u64,
+    pub muted: bool,
+    /// When a timed mute ends (RFC 3339).
+    pub mute_end: Option<String>,
+}
+
+impl ThreadNotify {
+    pub const ALL_MESSAGES: u64 = 2;
+    pub const ONLY_MENTIONS: u64 = 4;
+    pub const NO_MESSAGES: u64 = 8;
+
+    fn from_member(m: &Value) -> Self {
+        ThreadNotify {
+            flags: m["flags"].as_u64().unwrap_or(0),
+            muted: m["muted"].as_bool() == Some(true),
+            mute_end: m["mute_config"]["end_time"].as_str().map(String::from),
+        }
+    }
+
+    /// The level the flags set (0 all, 1 @mentions, 2 nothing), if any.
+    pub fn level(&self) -> Option<u8> {
+        [(Self::ALL_MESSAGES, 0), (Self::ONLY_MENTIONS, 1), (Self::NO_MESSAGES, 2)].into_iter().find(|(f, _)| self.flags & f != 0).map(|(_, l)| l)
+    }
+
+    /// Muted, and not a timed mute that has run out.
+    pub fn is_muted(&self) -> bool {
+        self.muted && !mute_ran_out(self.mute_end.as_ref())
+    }
+}
+
 fn mute_ran_out(end: Option<&String>) -> bool {
     end.and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok()).is_some_and(|t| t < chrono::Utc::now())
 }
@@ -705,6 +743,7 @@ impl Store {
         self.lurking.clear();
         // Before the servers: their threads carry your membership (`member`).
         self.joined_threads.clear();
+        self.thread_notify.clear();
 
         let merged = d["merged_members"].as_array();
         if let Some(guilds) = d["guilds"].as_array() {
@@ -956,7 +995,7 @@ impl Store {
             if let Ok(mut c) = Channel::deserialize(t) {
                 c.guild_id = Some(id);
                 if t["member"].is_object() {
-                    self.joined_threads.insert(c.id);
+                    self.join_thread(c.id, &t["member"]);
                 }
                 channel_ids.push(c.id);
                 self.channels.insert(c.id, c);
@@ -1094,7 +1133,7 @@ impl Store {
         let Ok(ch) = Channel::deserialize(v) else { return };
         // A thread sent with your membership of it: you're in it.
         if v["member"].is_object() && channel_kind::is_thread(ch.kind) {
-            self.joined_threads.insert(ch.id);
+            self.join_thread(ch.id, &v["member"]);
         }
         if let Some(gid) = ch.guild_id {
             if let Some(g) = self.guilds.get_mut(&gid) {
@@ -1103,7 +1142,35 @@ impl Store {
                 }
             }
         }
+        // A forum's last "message" is its newest post (what its read state
+        // acks): a new post moves it on.
+        if channel_kind::is_thread(ch.kind) {
+            if let Some(forum) = ch.parent_id.and_then(|p| self.channels.get_mut(&p)).filter(|f| channel_kind::is_forum(f.kind)) {
+                forum.last_message_id = forum.last_message_id.max(Some(ch.id));
+            }
+        }
         self.channels.insert(ch.id, ch);
+    }
+
+    /// Discord's "N NEW" by a forum in the channel list (its
+    /// ActiveJoinedThreadsStore): the open posts you don't follow and never
+    /// opened, created since you last looked at the forum (or, never, since
+    /// you joined the server). None on a muted forum.
+    pub fn new_posts(&self, forum: &Channel) -> usize {
+        if self.channel_muted(forum.id) {
+            return 0;
+        }
+        let joined = || {
+            let at = forum.guild_id.and_then(|g| self.guilds.get(&g)).and_then(|g| g.guild.joined_at.as_deref())?;
+            let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+            Some(Id::from_timestamp_ms(at.timestamp_millis().max(0) as u64))
+        };
+        let Some(since) = self.read_states.get(&forum.id).and_then(|r| r.last_read).or_else(joined) else { return 0 };
+        self.channels
+            .values()
+            .filter(|c| c.parent_id == Some(forum.id) && channel_kind::is_thread(c.kind) && !c.archived())
+            .filter(|c| c.id > since && !self.joined_threads.contains(&c.id) && !self.read_states.contains_key(&c.id))
+            .count()
     }
 
     /// CHANNEL_RECIPIENT_ADD / CHANNEL_RECIPIENT_REMOVE: someone joined or
@@ -1126,7 +1193,7 @@ impl Store {
             }
         }
         self.messages.remove(&id);
-        self.joined_threads.remove(&id);
+        self.leave_thread(id);
         self.pinned_dms.remove(&id);
         self.dm_flags.remove(&id);
         self.read_states.remove(&id);
@@ -1149,20 +1216,36 @@ impl Store {
         }
         for m in v["members"].as_array().into_iter().flatten() {
             if let Some(id) = Id::from_value(&m["id"]) {
-                self.joined_threads.insert(id);
+                self.join_thread(id, m);
             }
         }
+    }
+
+    /// You're in a thread; `member` (your thread member object, or null) its
+    /// notification settings. A member object always carries them: one
+    /// without `flags` still means none set.
+    pub fn join_thread(&mut self, id: Id, member: &Value) {
+        self.joined_threads.insert(id);
+        if member.is_object() {
+            self.thread_notify.insert(id, ThreadNotify::from_member(member));
+        }
+    }
+
+    /// You left a thread (or it's gone).
+    pub fn leave_thread(&mut self, id: Id) {
+        self.joined_threads.remove(&id);
+        self.thread_notify.remove(&id);
     }
 
     /// THREAD_MEMBERS_UPDATE: people joined or left a thread; Patina only
     /// tracks your own.
     pub fn thread_members_update(&mut self, v: &Value) {
         let (Some(id), Some(me)) = (Id::from_value(&v["id"]), self.me_id()) else { return };
-        if v["added_members"].as_array().into_iter().flatten().any(|m| Id::from_value(&m["user_id"]) == Some(me)) {
-            self.joined_threads.insert(id);
+        if let Some(m) = v["added_members"].as_array().into_iter().flatten().find(|m| Id::from_value(&m["user_id"]) == Some(me)) {
+            self.join_thread(id, m);
         }
         if v["removed_member_ids"].as_array().into_iter().flatten().any(|u| Id::from_value(u) == Some(me)) {
-            self.joined_threads.remove(&id);
+            self.leave_thread(id);
         }
     }
 
@@ -1310,7 +1393,14 @@ impl Store {
         const SEND_IN_THREADS: u64 = 1 << 38;
         let thread = channel_kind::is_thread(ch.kind);
         let need = if thread { SEND_IN_THREADS } else { permissions::SEND_MESSAGES };
-        self.channel_perms(ch).map_or(true, |p| p & need != 0)
+        !self.locked_out(ch) && self.channel_perms(ch).map_or(true, |p| p & need != 0)
+    }
+
+    /// A locked thread you can't post in: only moderators (Manage Threads)
+    /// may, as in Discord. Unknown permissions err on letting you in.
+    pub fn locked_out(&self, ch: &Channel) -> bool {
+        const MANAGE_THREADS: u64 = 1 << 34;
+        channel_kind::is_thread(ch.kind) && ch.locked() && self.channel_perms(ch).is_some_and(|p| p & MANAGE_THREADS == 0)
     }
 
     /// Whether you may add new reactions in a channel (Discord's
@@ -1896,9 +1986,13 @@ impl Store {
     /// The notification level for `ch` (0 all messages, 1 only @mentions,
     /// 2 nothing), worked out as Discord does: the channel's own override, then
     /// its category's (a thread: its channel's, then that category's), then the
-    /// server's setting, then the server's default. A thread you haven't joined
+    /// server's setting, then the server's default. A thread you're in has its
+    /// own setting first (its thread member flags); one you haven't joined
     /// alerts at most for @mentions.
     pub fn notify_level_for(&self, ch: Id) -> u8 {
+        if let Some(level) = self.thread_notify.get(&ch).and_then(ThreadNotify::level) {
+            return level;
+        }
         let c = self.channels.get(&ch);
         let parent = c.and_then(|c| c.parent_id);
         let grand = parent.and_then(|p| self.channels.get(&p)).and_then(|p| p.parent_id);
@@ -1921,6 +2015,9 @@ impl Store {
     /// doesn't count (Discord checks the end time itself).
     pub fn channel_muted(&self, ch: Id) -> bool {
         let muted = |id: Id| self.muted_channels.contains(&id) && !mute_ran_out(self.channel_mute_until.get(&id));
+        if self.thread_notify.get(&ch).is_some_and(ThreadNotify::is_muted) {
+            return true;
+        }
         let parent = self.channels.get(&ch).and_then(|c| c.parent_id);
         let grand = parent.and_then(|p| self.channels.get(&p)).and_then(|p| p.parent_id);
         [Some(ch), parent, grand].into_iter().flatten().any(muted)
@@ -2650,13 +2747,21 @@ impl Store {
         // Opened at its first message (JumpToTop): an older page has nothing
         // to add, and the newest page takes the chat back to the present.
         if cm.newer {
-            if before.is_some() {
-                cm.loading = false;
-                return;
+            match before {
+                // Above a page opened around a message far back: older ones
+                // load as you scroll up, as at the present.
+                // (Not at a channel's very first message, JumpToTop's.)
+                Some(b) if cm.has_more && cm.list.first().map(|m| m.id) == Some(b) => {}
+                Some(_) => {
+                    cm.loading = false;
+                    return;
+                }
+                None => {
+                    cm.list.clear();
+                    cm.newer = false;
+                    cm.loaded = false;
+                }
             }
-            cm.list.clear();
-            cm.newer = false;
-            cm.loaded = false;
         }
         // The disk-cached page is replaced by the real one (it may have
         // messages deleted since).
@@ -2720,6 +2825,39 @@ impl Store {
             }
         }
         true
+    }
+
+    /// The page around a message far back arrived (a jump to it): it
+    /// replaces what was loaded. Unless it reaches the channel's newest
+    /// message the chat is then far up its history, with newer pages below
+    /// and older ones above.
+    pub fn add_around(&mut self, channel: Id, msgs: Vec<Message>) {
+        let newest = self.channels.get(&channel).and_then(|c| c.last_message_id);
+        let mut msgs = msgs;
+        for m in &mut msgs {
+            self.users.insert(m.author.id, m.author.clone());
+            self.keep_thread(m);
+        }
+        msgs.sort_by_key(|m| m.id);
+        let at_present = msgs.last().is_some_and(|m| newest.is_none_or(|n| m.id >= n));
+        let cm = self.messages.entry(channel).or_default();
+        // Far back, or the loaded page is (JumpToTop's): no gap between the
+        // two. (At the present, messages still on their way out stay.)
+        if !at_present || cm.newer {
+            cm.list.clear();
+        }
+        cm.newer = !at_present;
+        cm.has_more = true;
+        cm.loaded = true;
+        cm.loading = false;
+        cm.from_cache = false;
+        cm.stale = false;
+        cm.error = None;
+        for m in msgs {
+            if let Err(i) = cm.list.binary_search_by_key(&m.id, |x| x.id) {
+                cm.list.insert(i, m);
+            }
+        }
     }
 
     /// Back from far up a channel's history (JumpToTop) to the present:
@@ -3432,6 +3570,27 @@ mod tests {
         assert!(store.can_send(&open));
     }
 
+    /// A locked forum post: only those with Manage Threads may reply.
+    #[test]
+    fn a_locked_post_takes_moderators_only() {
+        let gid = Id(500);
+        let mut store = Store { me: Some(serde_json::from_value(json!({ "id": "7", "username": "me" })).unwrap()), ..Store::default() };
+        let everyone = (permissions::VIEW_CHANNEL | permissions::SEND_MESSAGES | 1 << 38).to_string();
+        let guild = json!({ "id": "500", "name": "g", "owner_id": "1", "roles": [
+            { "id": "500", "name": "@everyone", "permissions": everyone, "position": 0 },
+            { "id": "501", "name": "mod", "permissions": (1u64 << 34).to_string(), "position": 1 },
+        ] });
+        store.guilds.insert(gid, GuildState { guild: serde_json::from_value(guild).unwrap(), channels: vec![] });
+        store.my_roles.insert(gid, vec![]);
+        let post = |locked: bool| -> Channel {
+            serde_json::from_value(json!({ "id": "30", "guild_id": "500", "type": 11, "thread_metadata": { "archived": false, "locked": locked } })).unwrap()
+        };
+        assert!(store.can_send(&post(false)) && !store.locked_out(&post(false)));
+        assert!(!store.can_send(&post(true)) && store.locked_out(&post(true)));
+        store.my_roles.insert(gid, vec![Id(501)]);
+        assert!(store.can_send(&post(true)) && !store.locked_out(&post(true)));
+    }
+
     /// Discord's crown rule: the owner has it unless a role with
     /// Administrator is displayed separately, even one nobody has.
     #[test]
@@ -3565,6 +3724,84 @@ mod tests {
         assert!(!store.guild_unread(Id(500)));
         store.upsert_channel(&json!({ "id": "20", "type": 11, "name": "t", "guild_id": "500", "parent_id": "10", "last_message_id": "9", "member": {} }));
         assert!(store.guild_unread(Id(500)));
+    }
+
+    /// A post you follow alerts by its own setting (thread member flags,
+    /// from the server, THREAD_MEMBER_UPDATE or THREAD_LIST_SYNC), else by
+    /// its forum's; its own mute silences it; leaving drops both.
+    #[test]
+    fn followed_posts_alert_by_their_own_settings() {
+        let mut store = Store::default();
+        store.me = Some(User { id: Id(1), ..Default::default() });
+        store.upsert_guild(&json!({ "id": "500", "name": "S", "default_message_notifications": 1,
+            "channels": [{ "id": "10", "type": 15, "name": "forum" }],
+            "threads": [{ "id": "20", "type": 11, "name": "post", "parent_id": "10", "member": { "flags": 1 } }],
+        }));
+        let msg = Message::deserialize(&json!({
+            "id": "99", "channel_id": "20", "guild_id": "500", "author": { "id": "2", "username": "a" },
+            "content": "hi", "timestamp": "2026-01-01T00:00:00+00:00",
+        }))
+        .unwrap();
+        // No level of its own: the forum's (here the server's @mentions).
+        assert!(!store.should_alert(&msg));
+        store.join_thread(Id(20), &json!({ "id": "20", "flags": 3 }));
+        assert!(store.should_alert(&msg), "All Messages on the post");
+        store.thread_list_sync(&json!({ "guild_id": "500", "threads": [], "members": [{ "id": "20", "flags": 9 }] }));
+        assert_eq!(store.notify_level_for(Id(20)), 2, "Nothing");
+        store.join_thread(Id(20), &json!({ "id": "20", "flags": 2, "muted": true, "mute_config": { "end_time": null } }));
+        assert!(!store.should_alert(&msg), "muted until turned back on");
+        store.join_thread(Id(20), &json!({ "id": "20", "flags": 2, "muted": true, "mute_config": { "end_time": "2001-01-01T00:00:00Z" } }));
+        assert!(store.should_alert(&msg), "a mute that ran out");
+        store.thread_members_update(&json!({ "id": "20", "removed_member_ids": ["1"] }));
+        assert!(!store.joined_threads.contains(&Id(20)) && !store.thread_notify.contains_key(&Id(20)));
+    }
+
+    /// A jump far back: the page around the message replaces the present one
+    /// and leaves the chat up its history, older pages still loading above
+    /// it; one that reaches the newest message is the present again.
+    #[test]
+    fn a_page_around_an_old_message_opens_the_history_there() {
+        let mut store = Store::default();
+        store.upsert_channel(&json!({ "id": "10", "type": 0, "name": "c", "last_message_id": "900" }));
+        let msg = |id: u64| Message::deserialize(&json!({ "id": id.to_string(), "channel_id": "10", "author": { "id": "2", "username": "a" }, "content": "", "timestamp": "2026-01-01T00:00:00+00:00" })).unwrap();
+        store.add_history(Id(10), None, (851..=900).rev().map(msg).collect());
+        store.add_around(Id(10), (100..150).rev().map(msg).collect());
+        let cm = &store.messages[&Id(10)];
+        assert!(cm.newer && cm.has_more && cm.list.first().unwrap().id == Id(100) && cm.list.len() == 50);
+        store.add_history(Id(10), Some(Id(100)), (50..100).rev().map(msg).collect());
+        assert_eq!(store.messages[&Id(10)].list.len(), 100, "older pages above it");
+        store.add_around(Id(10), (860..=900).rev().map(msg).collect());
+        assert!(!store.messages[&Id(10)].newer, "back at the present");
+    }
+
+    /// A forum's "N NEW": open posts since you last looked at it that you
+    /// neither follow nor opened; a new post moves the forum's newest post on,
+    /// so reading the forum clears them; a muted forum shows none.
+    #[test]
+    fn forums_count_new_posts_like_discord() {
+        let mut store = Store::default();
+        store.upsert_guild(&json!({ "id": "500", "name": "S", "channels": [{ "id": "10", "type": 15, "name": "forum", "last_message_id": "100" }] }));
+        store.read_states.insert(Id(10), ReadState { last_read: Some(Id(100)), mentions: 0 });
+        let post = |id: &str, extra: Value| {
+            let mut p = json!({ "id": id, "type": 11, "name": "p", "guild_id": "500", "parent_id": "10" });
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            p
+        };
+        let forum = |s: &Store| s.channels[&Id(10)].clone();
+        store.upsert_channel(&post("90", json!({})));
+        assert_eq!(store.new_posts(&forum(&store)), 0, "older than your last look");
+        store.upsert_channel(&post("101", json!({})));
+        store.upsert_channel(&post("102", json!({ "member": {} })));
+        store.upsert_channel(&post("103", json!({ "thread_metadata": { "archived": true } })));
+        store.upsert_channel(&post("104", json!({})));
+        store.read_states.insert(Id(104), ReadState::default());
+        assert_eq!(store.new_posts(&forum(&store)), 1, "not followed, open, not opened");
+        assert_eq!(forum(&store).last_message_id, Some(Id(104)));
+        assert_eq!(store.mark_read(Id(10)), Some(Id(104)));
+        assert_eq!(store.new_posts(&forum(&store)), 0);
+        store.upsert_channel(&post("105", json!({})));
+        store.muted_channels.insert(Id(10));
+        assert_eq!(store.new_posts(&forum(&store)), 0, "muted");
     }
 
     /// Notification settings decide alerts as in Discord: the channel's level,

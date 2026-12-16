@@ -55,10 +55,10 @@ enum ForumPostAct {
     /// Add or take one of the forum's tags.
     ToggleTag(Id),
     CopyLink,
-    /// Mute for this many seconds (-1: until unmuted).
-    Mute(i64),
-    /// 0 all messages, 1 @mentions, 2 nothing.
-    Notify(u8),
+    /// Mute for this many seconds (-1: until unmuted), or unmute (None).
+    Mute(Option<i64>),
+    /// Thread member flags: 2 all messages, 4 @mentions, 8 nothing.
+    Notify(u64),
     Delete,
     Followed(bool),
     CopyId,
@@ -123,6 +123,9 @@ pub struct ForumState {
     tags: Vec<Id>,
     /// The search box, which is also a new post's title.
     query: String,
+    /// A post menu action waiting on Discord's question (Delete Post, or
+    /// Pin Post over the post that's pinned already).
+    confirm: Option<(Id, ForumPostAct)>,
     draft: Option<PostDraft>,
     /// What the box searches for, and the posts Discord found (None until
     /// it has answered).
@@ -316,7 +319,10 @@ struct Card<'a> {
     posted: String,
     unread: bool,
     pinned: bool,
+    /// Locked but still open (a closed post shows no padlock, as in Discord).
     locked: bool,
+    /// Closed (archived): its title greyed.
+    closed: bool,
 }
 
 /// The tag pills on a card: at most three, then "+N".
@@ -328,22 +334,50 @@ fn paint_card_tags(ui: &Ui, clip: &egui::Painter, t: &Theme, tags: &[&ForumTag],
         labels.push((format!("+{}", tags.len() - shown), None));
     }
     for (label, emoji) in labels {
-        let text = clip.layout_no_wrap(label, strong(12.0), t.header_primary);
-        let lead = if emoji.is_some() { 18.0 } else { 0.0 };
-        let r = Rect::from_min_size(pos2(x, at.y), vec2(16.0 + lead + text.size().x, 24.0));
-        if lifted {
-            // (On a picture: the raised surface, so it reads over the image.)
-            clip.add(egui::epaint::Shadow { offset: vec2(0.0, 1.0), blur: 4.0, spread: 0.0, color: Color32::from_black_alpha(60) }.as_shape(r, 12.0));
-            clip.rect(r, 12.0, t.surface_high, Stroke::new(1.0_f32, t.border_subtle));
-        } else {
-            clip.rect(r, 12.0, overlay(0.12), Stroke::new(1.0_f32, t.border_subtle));
-        }
-        if let Some(url) = emoji {
-            egui::Image::new(url).paint_at(ui, Rect::from_center_size(pos2(r.left() + 15.0, r.center().y), vec2(14.0, 14.0)));
-        }
-        clip.galley(pos2(r.left() + 8.0 + lead, r.center().y - text.size().y / 2.0), text, t.header_primary);
-        x = r.right() + 8.0;
+        x = paint_tag_pill(ui, clip, t, &label, emoji, pos2(x, at.y), lifted).right() + 8.0;
     }
+}
+
+/// The width of a 24 px tag pill.
+fn tag_pill_width(p: &egui::Painter, label: &str, emoji: bool) -> f32 {
+    16.0 + if emoji { 18.0 } else { 0.0 } + p.layout_no_wrap(label.to_string(), strong(12.0), Color32::WHITE).size().x
+}
+
+/// One 24 px tag pill (emoji, name) with its top left at `at`.
+fn paint_tag_pill(ui: &Ui, clip: &egui::Painter, t: &Theme, label: &str, emoji: Option<String>, at: egui::Pos2, lifted: bool) -> Rect {
+    let text = clip.layout_no_wrap(label.to_string(), strong(12.0), t.header_primary);
+    let lead = if emoji.is_some() { 18.0 } else { 0.0 };
+    let r = Rect::from_min_size(at, vec2(16.0 + lead + text.size().x, 24.0));
+    if lifted {
+        // (On a picture: the raised surface, so it reads over the image.)
+        clip.add(egui::epaint::Shadow { offset: vec2(0.0, 1.0), blur: 4.0, spread: 0.0, color: Color32::from_black_alpha(60) }.as_shape(r, 12.0));
+        clip.rect(r, 12.0, t.surface_high, Stroke::new(1.0_f32, t.border_subtle));
+    } else {
+        clip.rect(r, 12.0, overlay(0.12), Stroke::new(1.0_f32, t.border_subtle));
+    }
+    if let Some(url) = emoji {
+        egui::Image::new(url).paint_at(ui, Rect::from_center_size(pos2(r.left() + 15.0, r.center().y), vec2(14.0, 14.0)));
+    }
+    clip.galley(pos2(r.left() + 8.0 + lead, r.center().y - text.size().y / 2.0), text, t.header_primary);
+    r
+}
+
+/// An open post's tags under its title in the chat (all of them, as the
+/// cards' pills, wrapping onto more lines when they must).
+pub(super) fn post_tags(ui: &mut Ui, t: &Theme, forum: &Channel, post: &Channel) {
+    let tags: Vec<&ForumTag> = post.applied_tags.iter().filter_map(|id| forum.available_tags.iter().find(|g| g.id == *id)).collect();
+    if tags.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        for tag in tags {
+            let emoji = tag_emoji(tag);
+            let w = tag_pill_width(ui.painter(), &tag.name, emoji.is_some());
+            let (r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+            paint_tag_pill(ui, ui.painter(), t, &tag.name, emoji, r.min, false);
+        }
+    });
 }
 
 /// The replies count and the leading reaction, centred on `mid`; returns
@@ -362,6 +396,34 @@ fn paint_reaction(ui: &Ui, clip: &egui::Painter, t: &Theme, reaction: &(Option<S
     }
     clip.galley(pos2(r.left() + 33.0, mid - text.size().y / 2.0), text, t.interactive_normal);
     r.right()
+}
+
+/// Whether a post menu action asks first, as in Discord: Delete Post
+/// always, Pin Post when another post of the forum is pinned (a forum pins
+/// one post at a time; pinning this one unpins that).
+fn needs_confirm<'a>(act: ForumPostAct, post: &Channel, channels: impl IntoIterator<Item = &'a Channel>) -> bool {
+    match act {
+        ForumPostAct::Delete => true,
+        ForumPostAct::Pinned(true) => channels
+            .into_iter()
+            .any(|c| c.id != post.id && c.parent_id.is_some() && c.parent_id == post.parent_id && channel_kind::is_thread(c.kind) && c.flags & Channel::FLAG_PINNED != 0),
+        _ => false,
+    }
+}
+
+/// Discord's order for the list: the open posts (a pinned one first), then
+/// the closed ones (likewise). Returns how many are open.
+fn order_posts(posts: &mut [&Channel]) -> usize {
+    posts.sort_by_key(|p| (p.archived(), p.flags & Channel::FLAG_PINNED == 0));
+    posts.iter().take_while(|p| !p.archived()).count()
+}
+
+/// "Older Posts" over the closed posts, with a rule to its right.
+fn older_heading(ui: &mut Ui, t: &Theme) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let text = ui.painter().text(pos2(r.left(), r.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Older Posts"), strong(14.0), t.header_secondary);
+    ui.painter().hline(text.right() + 8.0..=r.right(), r.center().y, Stroke::new(1.0_f32, t.border_subtle));
+    ui.add_space(12.0);
 }
 
 fn post_card(ui: &mut Ui, t: &Theme, c: &Card) -> Response {
@@ -398,7 +460,7 @@ fn post_card(ui: &mut Ui, t: &Theme, c: &Card) -> Response {
     }
     let title_font = strong(20.0);
     let title = super::elide_text_emoji(ui, c.title, &title_font, right - x - 8.0);
-    super::paint_text_emoji(ui, &clip, pos2(x, y + 12.0), &title, title_font, dim);
+    super::paint_text_emoji(ui, &clip, pos2(x, y + 12.0), &title, title_font, if c.closed { t.text_muted } else { dim });
     y += 30.0;
 
     // "Author: the first message", on one line.
@@ -484,7 +546,7 @@ fn grid_card(ui: &mut Ui, t: &Theme, c: &Card, w: f32) -> Response {
     }
     let title_font = strong(16.0);
     let title = super::elide_text_emoji(ui, c.title, &title_font, right - x);
-    super::paint_text_emoji(ui, &clip, pos2(x, y + 10.0), &title, title_font, if c.unread { t.header_primary } else { t.text_muted });
+    super::paint_text_emoji(ui, &clip, pos2(x, y + 10.0), &title, title_font, if c.unread && !c.closed { t.header_primary } else { t.text_muted });
 
     // The picture, or the first message in a box that fades out.
     let media = Rect::from_min_size(pos2(left, rect.top() + 60.0), vec2(w - 26.0, ((w - 26.0).max(1.0) * 2.0 / 3.0).ceil()));
@@ -887,7 +949,8 @@ impl Patina {
             posted: ago(post.id.timestamp_ms()),
             unread: last_read.is_some_and(|r| post.last_message_id.is_some_and(|l| l > r)),
             pinned: post.flags & Channel::FLAG_PINNED != 0,
-            locked: post.locked(),
+            locked: post.locked() && !post.archived(),
+            closed: post.archived(),
         }
     }
 
@@ -966,14 +1029,29 @@ impl Patina {
         }
         rows.push(item(None, crate::i18n::tr("Copy Link"), ForumPostAct::CopyLink));
         rows.push(Row::Sep);
-        let times: Vec<Row<ForumPostAct>> = MUTE_TIMES.iter().map(|(s, l)| item(None, crate::i18n::tr(l), ForumPostAct::Mute(*s))).collect();
-        rows.push(Row::Sub { glyph: None, label: crate::i18n::tr("Mute Post").into(), sub: None, rows: times });
-        let notify: Vec<Row<ForumPostAct>> = vec![
-            item(None, crate::i18n::tr("All Messages"), ForumPostAct::Notify(0)),
-            item(None, crate::i18n::tr("Only @mentions"), ForumPostAct::Notify(1)),
-            item(None, crate::i18n::tr("Nothing"), ForumPostAct::Notify(2)),
-        ];
-        rows.push(Row::Sub { glyph: None, label: crate::i18n::tr("Notification Settings").into(), sub: None, rows: notify });
+        // Both are your settings as the post's member: greyed out until you
+        // follow it, as in Discord.
+        let settings = self.store.thread_notify.get(&post.id);
+        if !following {
+            rows.push(Row::Item { glyph: None, label: crate::i18n::tr("Mute Post").into(), sub: None, act: ForumPostAct::Mute(None), danger: false, enabled: false });
+        } else if settings.is_some_and(crate::store::ThreadNotify::is_muted) {
+            let sub = settings.and_then(|s| s.mute_end.as_deref()).and_then(super::guild_menu::mute_until_label);
+            rows.push(Row::Item { glyph: None, label: crate::i18n::tr("Unmute Post").into(), sub, act: ForumPostAct::Mute(None), danger: false, enabled: true });
+        } else {
+            let times: Vec<Row<ForumPostAct>> = MUTE_TIMES.iter().map(|(s, l)| item(None, crate::i18n::tr(l), ForumPostAct::Mute(Some(*s)))).collect();
+            rows.push(Row::Sub { glyph: None, label: crate::i18n::tr("Mute Post").into(), sub: None, rows: times });
+        }
+        if following {
+            use crate::store::ThreadNotify;
+            let level = self.store.notify_level_for(post.id);
+            let notify: Vec<Row<ForumPostAct>> = [(ThreadNotify::ALL_MESSAGES, 0, "All Messages"), (ThreadNotify::ONLY_MENTIONS, 1, "Only @mentions"), (ThreadNotify::NO_MESSAGES, 2, "Nothing")]
+                .into_iter()
+                .map(|(flags, l, label)| Row::Radio { label: crate::i18n::tr(label).into(), sub: None, on: level == l, act: ForumPostAct::Notify(flags) })
+                .collect();
+            rows.push(Row::Sub { glyph: None, label: crate::i18n::tr("Notification Settings").into(), sub: None, rows: notify });
+        } else {
+            rows.push(Row::Item { glyph: None, label: crate::i18n::tr("Notification Settings").into(), sub: None, act: ForumPostAct::Notify(0), danger: false, enabled: false });
+        }
         rows.push(Row::Sep);
         if manage {
             rows.push(item(None, crate::i18n::tr(if pinned { "Unpin Post" } else { "Pin Post" }), ForumPostAct::Pinned(!pinned)));
@@ -990,6 +1068,7 @@ impl Patina {
 
     /// Draws the forum post menu and runs what it picks.
     pub fn forum_post_menu_ui(&mut self, ctx: &egui::Context) {
+        self.forum_post_confirm_ui(ctx);
         let Some((post, at, opened)) = self.forum_post_menu else { return };
         let Some(pc) = self.store.channels.get(&post).cloned() else {
             self.forum_post_menu = None;
@@ -1007,8 +1086,83 @@ impl Patina {
             self.forum_post_menu = None;
         } else if let Some(act) = picked {
             self.forum_post_menu = None;
-            self.run_forum_post_act(post, act);
+            if needs_confirm(act, &pc, self.store.channels.values()) {
+                self.forum.confirm = Some((post, act));
+            } else {
+                self.run_forum_post_act(post, act);
+            }
         }
+    }
+
+    /// Discord's question before a post menu action that can't be taken
+    /// back: "Delete Post", or "Pin this post?" when another post is pinned.
+    fn forum_post_confirm_ui(&mut self, ctx: &egui::Context) {
+        let Some((post, act)) = self.forum.confirm else { return };
+        if !self.store.channels.contains_key(&post) {
+            self.forum.confirm = None;
+            return;
+        }
+        let t = self.theme.clone();
+        let (title, body, ok) = match act {
+            ForumPostAct::Delete => ("Delete Post", "Are you sure you want to delete this post?", "Delete"),
+            _ => ("Pin this post?", "There's a post that's pinned already. Pinning this post will remove the existing pinned post.", "Pin"),
+        };
+        let danger = act == ForumPostAct::Delete;
+        let (mut go, mut cancel) = (false, false);
+        let closed = super::guild_menu::dialog(ctx, &t, title, None, 440.0, |ui| {
+            ui.add(egui::Label::new(RichText::new(crate::i18n::tr(body)).size(16.0).color(t.text_normal)).wrap());
+            ui.add_space(24.0);
+            super::guild_menu::footer(ui, |ui| {
+                let fill = if danger { t.danger } else { t.accent };
+                let text = RichText::new(crate::i18n::tr(ok)).font(strong(14.0)).color(Color32::WHITE);
+                go = ui.add(egui::Button::new(text).fill(fill).rounding(8.0).min_size(vec2(96.0, 38.0))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                cancel = super::guild_menu::secondary(ui, &t, "Cancel").clicked();
+            });
+        });
+        if go {
+            self.forum.confirm = None;
+            self.run_forum_post_act(post, act);
+        } else if cancel || closed {
+            self.forum.confirm = None;
+        }
+    }
+
+    /// The post's link (Discord's), to the clipboard.
+    pub(super) fn copy_post_link(&mut self, post: Id) {
+        let g = self.store.channels.get(&post).and_then(|c| c.guild_id).map_or_else(|| "@me".to_string(), |g| g.to_string());
+        self.ctx.copy_text(format!("https://discord.com/channels/{g}/{post}"));
+        self.toast(crate::i18n::tr("Link copied."), false);
+    }
+
+    /// Discord's bar under a post's first message: Follow / Following (a
+    /// bell) and a button that copies the post's link.
+    pub(super) fn forum_post_bar(&self, ui: &mut Ui, post: &Channel, actions: &mut Vec<super::chat::UiAction>) {
+        use super::chat::UiAction;
+        let t = &self.theme;
+        let following = self.store.joined_threads.contains(&post.id);
+        ui.horizontal(|ui| {
+            // (Under the message's text: past the avatar's gutter.)
+            ui.add_space(72.0);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let label = crate::i18n::tr(if following { "Following" } else { "Follow" });
+            let text = ui.painter().layout_no_wrap(label.to_string(), medium(14.0), t.header_primary);
+            let (r, resp) = ui.allocate_exact_size(vec2(12.0 + 16.0 + 6.0 + text.size().x + 12.0, 32.0), Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            ui.painter().rect_filled(r, 8.0, if resp.hovered() { t.controls.hover } else { overlay(0.12) });
+            super::paint_icon(ui.painter(), Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(16.0, 16.0)), icon::BELL, t.header_primary);
+            ui.painter().galley(pos2(r.left() + 34.0, r.center().y - text.size().y / 2.0), text, t.header_primary);
+            if resp.clicked() {
+                actions.push(UiAction::FollowPost { post: post.id, on: !following });
+            }
+            let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Copy Link"));
+            ui.painter().rect_filled(r, 8.0, if resp.hovered() { t.controls.hover } else { overlay(0.12) });
+            super::paint_icon(ui.painter(), Rect::from_center_size(r.center(), vec2(16.0, 16.0)), icon::LINK, t.header_primary);
+            if resp.clicked() {
+                actions.push(UiAction::CopyPostLink(post.id));
+            }
+        });
+        ui.add_space(8.0);
     }
 
     fn run_forum_post_act(&mut self, post: Id, act: ForumPostAct) {
@@ -1044,13 +1198,9 @@ impl Patina {
                     self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Tags(tags) });
                 }
             }
-            ForumPostAct::CopyLink => {
-                let g = self.store.channels.get(&post).and_then(|c| c.guild_id).map_or_else(|| "@me".to_string(), |g| g.to_string());
-                self.ctx.copy_text(format!("https://discord.com/channels/{g}/{post}"));
-                self.toast(crate::i18n::tr("Link copied."), false);
-            }
-            ForumPostAct::Mute(secs) => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Notifications(2, Some(secs.max(0) as u32)) }),
-            ForumPostAct::Notify(level) => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Notifications(level, None) }),
+            ForumPostAct::CopyLink => self.copy_post_link(post),
+            ForumPostAct::Mute(mute) => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Mute(mute) }),
+            ForumPostAct::Notify(flags) => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Notify(flags) }),
             ForumPostAct::Delete => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Deleted }),
             ForumPostAct::Followed(on) => self.backend.send(Command::ForumPost { post, kind: ForumPostKind::Followed(on) }),
             ForumPostAct::CopyId => {
@@ -1427,37 +1577,48 @@ impl Patina {
                     if searching {
                         posts = found.into_iter().flatten().filter_map(|id| self.store.channels.get(id)).collect();
                     }
-                    // Pinned posts lead, as in Discord.
-                    posts.sort_by_key(|p| p.flags & Channel::FLAG_PINNED == 0);
+                    // Pinned posts lead, as in Discord; the closed ones follow
+                    // under "Older Posts" (search results keep Discord's order).
+                    let open_n = if searching {
+                        posts.sort_by_key(|p| p.flags & Channel::FLAG_PINNED == 0);
+                        posts.len()
+                    } else {
+                        order_posts(&mut posts)
+                    };
                     let shown = posts.len();
                     let thumb_px = if gallery { 600 } else { 144 };
-                    if gallery {
-                        let (cols, w) = grid_columns(ui.available_width());
-                        for row in posts.chunks(cols) {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(GRID_GAP, 0.0);
-                                for post in row {
-                                    let title = Store::channel_label(post);
-                                    let resp = grid_card(ui, &t, &self.forum_card(channel, post, &title, by_creation, thumb_px), w);
-                                    if resp.clicked() {
-                                        open = Some(post.id);
-                                    } else if resp.secondary_clicked() {
-                                        post_menu = Some((post.id, ui.ctx().input(|i| i.pointer.interact_pos().unwrap_or_default())));
-                                    }
-                                }
-                            });
-                            ui.add_space(GRID_GAP);
+                    for (i, part) in [&posts[..open_n], &posts[open_n..]].into_iter().enumerate() {
+                        if i == 1 && !part.is_empty() {
+                            older_heading(ui, &t);
                         }
-                    } else {
-                        for post in posts {
-                            let title = Store::channel_label(post);
-                            let resp = post_card(ui, &t, &self.forum_card(channel, post, &title, by_creation, thumb_px));
-                            if resp.clicked() {
-                                open = Some(post.id);
-                            } else if resp.secondary_clicked() {
-                                post_menu = Some((post.id, ui.ctx().input(|i| i.pointer.interact_pos().unwrap_or_default())));
+                        if gallery {
+                            let (cols, w) = grid_columns(ui.available_width());
+                            for row in part.chunks(cols) {
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(GRID_GAP, 0.0);
+                                    for post in row {
+                                        let title = Store::channel_label(post);
+                                        let resp = grid_card(ui, &t, &self.forum_card(channel, post, &title, by_creation, thumb_px), w);
+                                        if resp.clicked() {
+                                            open = Some(post.id);
+                                        } else if resp.secondary_clicked() {
+                                            post_menu = Some((post.id, ui.ctx().input(|i| i.pointer.interact_pos().unwrap_or_default())));
+                                        }
+                                    }
+                                });
+                                ui.add_space(GRID_GAP);
                             }
-                            ui.add_space(16.0);
+                        } else {
+                            for post in part {
+                                let title = Store::channel_label(post);
+                                let resp = post_card(ui, &t, &self.forum_card(channel, post, &title, by_creation, thumb_px));
+                                if resp.clicked() {
+                                    open = Some(post.id);
+                                } else if resp.secondary_clicked() {
+                                    post_menu = Some((post.id, ui.ctx().input(|i| i.pointer.interact_pos().unwrap_or_default())));
+                                }
+                                ui.add_space(16.0);
+                            }
                         }
                     }
 
@@ -1554,11 +1715,12 @@ impl Patina {
         }
         if submit {
             if let Some(d) = &self.forum.draft {
+                let content = self.resolve_mentions(&self.expand_shortcodes(d.message.trim(), ch), ch);
                 let body = json!({
                     "name": self.forum.query.trim(),
                     "auto_archive_duration": channel.default_auto_archive_duration.unwrap_or(4320),
                     "applied_tags": d.tags.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
-                    "message": { "content": d.message.trim() },
+                    "message": { "content": content },
                 });
                 self.api("forum:create", reqwest::Method::POST, format!("/channels/{ch}/threads"), Some(body));
             }
@@ -1583,8 +1745,10 @@ impl Patina {
         if let Some((post, at)) = post_menu {
             self.open_forum_post_menu(post, at);
         }
+        // A post opens beside the list, as in Discord (unless "Open threads
+        // in split view" is off: then in the list's place).
         if let Some(id) = open {
-            self.select_channel(Some(id));
+            self.open_thread(id);
         }
     }
 
@@ -1722,3 +1886,39 @@ impl Patina {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn post(id: u64, parent: u64, pinned: bool, archived: bool) -> Channel {
+        serde_json::from_value(json!({
+            "id": id.to_string(), "guild_id": "1", "parent_id": parent.to_string(), "type": 11,
+            "flags": if pinned { Channel::FLAG_PINNED } else { 0 },
+            "thread_metadata": { "archived": archived, "locked": archived },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn delete_always_asks_and_pin_asks_over_another_pinned_post() {
+        let (a, b, elsewhere) = (post(10, 5, false, false), post(11, 5, true, false), post(12, 6, true, false));
+        assert!(needs_confirm(ForumPostAct::Delete, &a, []));
+        assert!(!needs_confirm(ForumPostAct::Pinned(true), &a, [&a, &elsewhere]));
+        assert!(needs_confirm(ForumPostAct::Pinned(true), &a, [&a, &b]));
+        // Unpinning, or pinning the post that's pinned already: no question.
+        assert!(!needs_confirm(ForumPostAct::Pinned(false), &b, [&a, &b]));
+        assert!(!needs_confirm(ForumPostAct::Pinned(true), &b, [&a, &b]));
+        assert!(!needs_confirm(ForumPostAct::Closed(true), &a, [&b]));
+    }
+
+    #[test]
+    fn closed_posts_come_after_the_open_ones() {
+        let (open, pinned, closed, closed_pinned) = (post(1, 5, false, false), post(2, 5, true, false), post(3, 5, false, true), post(4, 5, true, true));
+        let mut posts = vec![&closed, &open, &closed_pinned, &pinned];
+        assert_eq!(order_posts(&mut posts), 2);
+        assert_eq!(posts.iter().map(|p| p.id.0).collect::<Vec<_>>(), [2, 1, 4, 3]);
+        let mut none_open = vec![&closed];
+        assert_eq!(order_posts(&mut none_open), 0);
+    }
+}

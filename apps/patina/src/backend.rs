@@ -34,9 +34,11 @@ pub enum ForumPostKind {
     /// Follow (`true`) or unfollow (`false`): your membership of it, which
     /// carries its notifications.
     Followed(bool),
-    /// Notification level (0 all messages, 1 @mentions, 2 nothing), and, when
-    /// the seconds are set, muted for that long.
-    Notifications(u8, Option<u32>),
+    /// Its notification setting: thread member flags (2 all messages,
+    /// 4 @mentions, 8 nothing).
+    Notify(u64),
+    /// Mute it for so many seconds (-1: until unmuted), or unmute it (None).
+    Mute(Option<i64>),
 }
 
 pub enum Command {
@@ -56,6 +58,8 @@ pub enum Command {
     FetchMessages { channel: Id, before: Option<Id> },
     /// The JumpToTop plugin: the page just after `after` (0: the channel's first).
     FetchMessagesAfter { channel: Id, after: Id },
+    /// The page around a message (a jump to one that isn't loaded).
+    FetchMessagesAround { channel: Id, around: Id },
     Send(OutgoingMessage),
     Edit { channel: Id, id: Id, content: String },
     /// The AddAttachments plugin: an edit that keeps these attachments and
@@ -261,6 +265,8 @@ pub enum Event {
     Messages { channel: Id, before: Option<Id>, result: Result<Vec<Message>, String> },
     /// The page asked for with [`Command::FetchMessagesAfter`].
     MessagesAfter { channel: Id, after: Id, result: Result<Vec<Message>, String> },
+    /// The page asked for with [`Command::FetchMessagesAround`].
+    MessagesAround { channel: Id, around: Id, result: Result<Vec<Message>, String> },
     SendFailed { channel: Id, nonce: String, error: String },
     /// Discord wants a captcha solved before it takes this friend request.
     FriendCaptcha { user: Id, challenge: crate::captcha_view::Challenge, stranger: bool },
@@ -1090,10 +1096,10 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                             .set_thread_follow(post, *on)
                             .await
                             .map(|()| if *on { "Following this post." } else { "No longer following this post." }),
-                        ForumPostKind::Notifications(level, mute) => http
-                            .set_thread_notifications(post, *level, *mute)
-                            .await
-                            .map(|()| "Notification settings saved."),
+                        ForumPostKind::Notify(flags) => http.set_thread_notify(post, *flags).await.map(|()| "Notification settings saved."),
+                        ForumPostKind::Mute(mute) => http
+                            .mute_thread(post, mute.map(|s| (s, (s > 0).then(|| (chrono::Utc::now() + chrono::Duration::seconds(s)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)))))
+                            .await.map(|()| if mute.is_some() { "Post muted." } else { "Post unmuted." }),
                     };
                     // Discord's own words, without "Discord returned 400:".
                     let result = result
@@ -1838,6 +1844,13 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 tokio::spawn(async move {
                     let result = http.messages(channel, before, 50).await.map_err(|e| format!("{e:#}"));
                     em.emit(Event::Messages { channel, before, result });
+                });
+            }
+            Command::FetchMessagesAround { channel, around } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = http.messages_around(channel, around, 50).await.map_err(|e| format!("{e:#}"));
+                    em.emit(Event::MessagesAround { channel, around, result });
                 });
             }
             Command::FetchMessagesAfter { channel, after } => {

@@ -1715,6 +1715,8 @@ pub mod icon {
     /// has no ribbon or clock, so these come from the system Segoe fonts the
     /// icon family falls back to on Windows.
     pub const BOOKMARK: &str = "\u{E8A4}";
+    /// Segoe's View (an eye, E890): an upload's "Spoiler Attachment".
+    pub const EYE: &str = "\u{E890}";
     pub const CLOCK: &str = "\u{E917}";
 }
 

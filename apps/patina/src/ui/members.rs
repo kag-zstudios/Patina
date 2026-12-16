@@ -937,6 +937,8 @@ impl Patina {
         // (channel, the mention to jump to)
         let mut goto: Option<(Id, Id)> = None;
         let brand = t.accent_text();
+        let unreads = ctx.data(|d| d.get_temp::<bool>(super::inbox_unreads::tab_id())).unwrap_or(false);
+        let mut close_unreads = false;
         let area = egui::Area::new(egui::Id::new("inbox_popout"))
             .order(Order::Foreground)
             .pivot(Align2::RIGHT_TOP)
@@ -957,15 +959,30 @@ impl Patina {
                         let mid = head.top() + 16.0 + 17.0;
                         p.text(pos2(head.left() + 26.0, mid), Align2::CENTER_CENTER, icon::INBOX, icon_font(20.0), t.header_primary);
                         p.text(pos2(head.left() + 44.0, mid), Align2::LEFT_CENTER, "Inbox", FontId::new(20.0, egui::FontFamily::Name(crate::style::BOLD.into())), t.header_primary);
-                        // The tab strip: Mentions is the one Patina has.
+                        // The tab strip: Mentions and Unreads (the open one
+                        // in brand colour, underlined).
                         let tab_font = FontId::new(14.0, egui::FontFamily::Name(crate::style::BOLD.into()));
-                        let tab = Rect::from_min_size(pos2(head.left() + 16.0, head.bottom() - 20.0), vec2(105.6, 20.0));
-                        p.text(pos2(tab.center().x, tab.top() + 7.0), Align2::CENTER_CENTER, crate::i18n::tr("Mentions"), tab_font, brand);
-                        p.rect_filled(Rect::from_min_max(pos2(tab.left(), tab.bottom() - 2.0), tab.right_bottom()), egui::Rounding { nw: 2.0, ne: 2.0, sw: 0.0, se: 0.0 }, brand);
+                        for (i, label) in ["Mentions", "Unreads"].into_iter().enumerate() {
+                            let tab = Rect::from_min_size(pos2(head.left() + 16.0 + i as f32 * 105.6, head.bottom() - 20.0), vec2(105.6, 20.0));
+                            let open = unreads == (i == 1);
+                            let r = ui.interact(tab, egui::Id::new(("inbox_tab", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let colour = if open { brand } else if r.hovered() { t.interactive_hover } else { t.interactive_normal };
+                            p.text(pos2(tab.center().x, tab.top() + 7.0), Align2::CENTER_CENTER, crate::i18n::tr(label), tab_font.clone(), colour);
+                            if open {
+                                p.rect_filled(Rect::from_min_max(pos2(tab.left(), tab.bottom() - 2.0), tab.right_bottom()), egui::Rounding { nw: 2.0, ne: 2.0, sw: 0.0, se: 0.0 }, brand);
+                            }
+                            if r.clicked() {
+                                ctx.data_mut(|d| d.insert_temp(super::inbox_unreads::tab_id(), i == 1));
+                            }
+                        }
                         p.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0_f32, t.border_subtle));
                         ScrollArea::vertical().max_height(512.0).min_scrolled_height(512.0).auto_shrink([false, false]).show(ui, |ui| {
                             Frame::none().inner_margin(Margin { left: 16.0, right: 16.0, top: 16.0, bottom: 0.0 }).show(ui, |ui| {
                                 ui.set_width(528.0);
+                                if unreads {
+                                    close_unreads = self.inbox_unreads_ui(ui, &t, &mut actions);
+                                    return;
+                                }
                                 match &result {
                                     None => {
                                         // Stand-in messages until the mentions arrive.
@@ -1006,6 +1023,7 @@ impl Patina {
         for a in actions {
             self.apply_action(a);
         }
+        close |= close_unreads;
         if area.response.clicked_elsewhere() && self.inbox_opened_frame + 1 < ctx.cumulative_pass_nr() {
             close = true;
         }
@@ -1075,7 +1093,7 @@ impl Patina {
 
     /// A mention laid out like a cozy chat message: 40 px avatar 16 px in, name
     /// (16 medium, role colour) and time (12) then the text (16/22) from 72 px.
-    fn inbox_message(&self, ui: &mut Ui, t: &crate::style::Theme, m: &Message, actions: &mut Vec<super::chat::UiAction>) {
+    pub(super) fn inbox_message(&self, ui: &mut Ui, t: &crate::style::Theme, m: &Message, actions: &mut Vec<super::chat::UiAction>) {
         ui.add_space(2.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);

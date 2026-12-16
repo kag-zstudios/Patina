@@ -287,7 +287,9 @@ impl Patina {
         let (me, guild) = (self.store.me_id(), m.guild_id.or_else(|| self.store.channels.get(&m.channel_id).and_then(|c| c.guild_id)));
         // You can remove embeds from your own messages, and with Manage
         // Messages from anyone's.
-        let can_suppress = me == Some(m.author.id) || guild.is_some_and(|g| self.store.has_perm(g, 1 << 13));
+        // (Not a forwarded message's: those are the original's.)
+        let forwarded = m.message_reference.as_ref().is_some_and(|r| r.kind == 1);
+        let can_suppress = !forwarded && (me == Some(m.author.id) || guild.is_some_and(|g| self.store.has_perm(g, 1 << 13)));
         // Discord's accessories box: 2 px above its first item, 4 px between
         // items, 2 px below the last.
         let mut shown = 0usize;

@@ -1471,13 +1471,13 @@ fn primary(ui: &mut Ui, t: &Theme, text: &str) -> egui::Response {
     ui.add(egui::Button::new(bold(text).size(14.0).color(Color32::WHITE)).fill(t.accent).rounding(8.0).min_size(vec2(96.0, 38.0))).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn secondary(ui: &mut Ui, t: &Theme, text: &str) -> egui::Response {
+pub(super) fn secondary(ui: &mut Ui, t: &Theme, text: &str) -> egui::Response {
     let text = crate::i18n::tr(text);
     ui.add(egui::Button::new(bold(text).size(14.0).color(t.header_primary)).fill(crate::style::overlay(0.12)).rounding(8.0).min_size(vec2(96.0, 38.0))).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A dialog's button row, right-aligned (only as tall as its buttons).
-fn footer(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+pub(super) fn footer(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.0), Layout::right_to_left(Align::Center), add);
 }
 

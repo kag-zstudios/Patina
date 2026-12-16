@@ -985,6 +985,13 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 msgs.truncate(50);
                 em.emit(Event::MessagesAfter { channel, after, result: Ok(msgs) });
             }
+            // The demo's histories are one page: around a message is all of it.
+            Command::FetchMessagesAround { channel, around } => {
+                let page = if blank() { Vec::new() } else { history(channel.0, None) };
+                page.iter().for_each(|v| state.remember(v));
+                let msgs: Vec<Message> = page.iter().filter_map(|v| Message::deserialize(v).ok()).collect();
+                em.emit(Event::MessagesAround { channel, around, result: Ok(msgs) });
+            }
             Command::FetchBytes(url) => {
                 let result = state
                     .files

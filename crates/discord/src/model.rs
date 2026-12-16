@@ -1295,9 +1295,36 @@ pub struct Attachment {
     pub duration_secs: Option<f32>,
     /// A voice message's loudness over time: up to 256 bytes, base64.
     pub waveform: Option<String>,
+    /// Discord's attachment flags (see [`attachment_flags`]).
+    pub flags: u64,
+}
+
+/// Bits of [`Attachment::flags`].
+pub mod attachment_flags {
+    /// Sent as a spoiler.
+    pub const IS_SPOILER: u64 = 1 << 3;
+    /// Discord's explicit-media filter flagged it.
+    pub const CONTAINS_EXPLICIT_MEDIA: u64 = 1 << 4;
+    /// An animated picture.
+    pub const IS_ANIMATED: u64 = 1 << 5;
 }
 
 impl Attachment {
+    /// Sent as a spoiler (the flag, or Discord's `SPOILER_` name).
+    pub fn is_spoiler(&self) -> bool {
+        self.flags & attachment_flags::IS_SPOILER != 0 || self.filename.starts_with("SPOILER_")
+    }
+
+    /// Flagged by Discord as explicit media (blurred until revealed).
+    pub fn is_explicit(&self) -> bool {
+        self.flags & attachment_flags::CONTAINS_EXPLICIT_MEDIA != 0
+    }
+
+    /// An animated picture (GIF, animated WebP / PNG).
+    pub fn is_animated(&self) -> bool {
+        self.flags & attachment_flags::IS_ANIMATED != 0
+    }
+
     pub fn is_image(&self) -> bool {
         match &self.content_type {
             Some(ct) => ct.starts_with("image/"),
@@ -1904,6 +1931,10 @@ pub struct OutgoingMessage {
     pub sticker_ids: Vec<String>,
     #[serde(skip)]
     pub uploads: Vec<Upload>,
+    /// Each upload's description (alt text), in `uploads`' order; missing
+    /// or empty ones send none.
+    #[serde(skip)]
+    pub descriptions: Vec<Option<String>>,
     /// The answer to a captcha Discord demanded for this message, solved by the person.
     #[serde(skip)]
     pub captcha: Option<CaptchaAnswer>,
@@ -1967,6 +1998,24 @@ mod activity_tests {
         assert_eq!(m.attachments[0].duration_secs, Some(4.5));
         assert_eq!(m.attachments[0].waveform.as_deref(), Some("AP8="));
         assert!(!Message::default().is_voice_message());
+    }
+
+    #[test]
+    fn attachment_flags_are_read() {
+        let m: Message = serde_json::from_value(serde_json::json!({
+            "attachments": [
+                { "id": "1", "filename": "a.png", "flags": 16 },
+                { "id": "2", "filename": "b.gif", "flags": 40 },
+                { "id": "3", "filename": "SPOILER_c.png" },
+                { "id": "4", "filename": "d.png" }
+            ]
+        }))
+        .unwrap();
+        let a = &m.attachments;
+        assert!(a[0].is_explicit() && !a[0].is_spoiler() && !a[0].is_animated());
+        assert!(a[1].is_spoiler() && a[1].is_animated() && !a[1].is_explicit());
+        assert!(a[2].is_spoiler() && a[2].flags == 0);
+        assert!(!a[3].is_spoiler() && !a[3].is_explicit());
     }
 
     #[test]

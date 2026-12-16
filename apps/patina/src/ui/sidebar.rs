@@ -18,6 +18,9 @@ const DM_UNMUTE: u8 = 13;
 const DM_CLEAR_LOGS: u8 = 14;
 /// The JumpToTop plugin "Jump to first message".
 const DM_JUMP_TOP: u8 = 15;
+/// A group DM's "Change Icon" / "Remove Icon" (its owner's).
+const DM_CHANGE_ICON: u8 = 16;
+const DM_REMOVE_ICON: u8 = 17;
 const DM_MUTE_FOR: u8 = 20;
 
 /// Discord's permission to set a voice channel's status.
@@ -479,6 +482,8 @@ struct RowExtras {
     marks_w: f32,
     /// A voice channel with a call going on: Discord's green speaker.
     live: bool,
+    /// A forum's new posts ("N NEW").
+    new_posts: usize,
 }
 
 /// Room the plugins' marks take after a channel's name.
@@ -498,6 +503,8 @@ struct RowRight {
     marks_w: f32,
     /// See [`RowExtras::live`].
     live: bool,
+    /// See [`RowExtras::new_posts`].
+    new_posts: usize,
 }
 
 struct RowOut {
@@ -513,7 +520,7 @@ fn channel_row_ex(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: b
     // Private channels get Discord's locked icon (# / speaker with a padlock).
     let icon_text = if ex.private { super::locked_icon(icon_text) } else { icon_text };
     let buttons = ex.can_edit as u8 + ex.can_invite as u8;
-    let right = RowRight { buttons, users: ex.users, marks_w: ex.marks_w, live: ex.live };
+    let right = RowRight { buttons, users: ex.users, marks_w: ex.marks_w, live: ex.live, new_posts: ex.new_posts };
     let (resp, marks) = channel_row(ui, t, selected, unread, muted, mentions, icon_text, name, right);
     let r = resp.rect;
     let inner = Rect::from_min_max(pos2(r.left() + 8.0, r.top() + 1.0), pos2(r.right() - 8.0, r.bottom() - 1.0));
@@ -593,10 +600,18 @@ fn channel_row(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: bool
     let mentions = if show_buttons { 0 } else { mentions };
     // Discord shows the user count only where nothing else sits.
     let users = right.users.filter(|_| !show_buttons && mentions == 0 && !selected).map(|(n, limit)| UserLimitPill::new(ui, t, n, limit));
+    // Discord's "{count} New" (uppercase, 12 px semibold, --text-brand) when
+    // no mention badge is there.
+    let new_posts = (!show_buttons && mentions == 0 && right.new_posts > 0).then(|| {
+        let text = crate::i18n::trf("{count} New", &[("count", &right.new_posts)]).to_uppercase();
+        ui.painter().layout_no_wrap(text, FontId::new(12.0, egui::FontFamily::Name(crate::style::BOLD.into())), t.accent_text())
+    });
     let reserve = if show_buttons {
         right.buttons as f32 * 20.0 + 9.0
     } else if mentions > 0 {
         30.0
+    } else if let Some(g) = &new_posts {
+        g.size().x + 12.0
     } else if let Some(p) = &users {
         p.width() + 12.0
     } else {
@@ -612,7 +627,10 @@ fn channel_row(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: bool
             .rect_filled(Rect::from_center_size(pos2(rect.left(), rect.center().y), vec2(8.0, 8.0)), 4.0, t.header_primary);
     }
     mention_badge(ui, pos2(inner.right() - 16.0, inner.center().y), mentions);
-    if let Some(p) = users {
+    if let Some(g) = new_posts {
+        let at = pos2(inner.right() - 8.0 - g.size().x, inner.center().y - g.size().y / 2.0);
+        ui.painter().galley(at, g, Color32::PLACEHOLDER);
+    } else if let Some(p) = users {
         p.paint(ui.painter(), t, pos2(inner.right() - 8.0, inner.center().y));
     }
     (resp, marks)
@@ -2045,6 +2063,7 @@ impl Patina {
                         users,
                         marks_w: if nsfw_tag { NSFW_TAG_W } else { 0.0 } + if typing.is_some() { TYPING_DOTS_W } else { 0.0 } + if eye { HIDDEN_EYE_W } else { 0.0 },
                         live: ch.is_some_and(|c| self.store.voice_is_live(c)),
+                        new_posts: ch.filter(|c| channel_kind::is_forum(c.kind) && !*hidden).map_or(0, |c| self.store.new_posts(c)),
                     };
                     let mut out = channel_row_ex(ui, t, selected, unread, muted, mentions, glyph, name, ex);
                     note_unread(ui, &mut unread_rows, jump, *id, out.resp.rect, unread && !muted, mentions);
@@ -2644,6 +2663,7 @@ impl Patina {
         if let Some(Err(e)) = self.api_take("dm-mute") {
             self.toast(crate::i18n::trf("Couldn't save that setting: {e}", &[("e", &e)]), true);
         }
+        self.group_dm_results();
         let Some((id, at, opened)) = self.dm_menu else { return };
         let Some(chan) = self.store.channels.get(&id) else {
             self.dm_menu = None;
@@ -2713,6 +2733,12 @@ impl Patina {
         if is_group {
             if can_invite {
                 rows.push(row(None, "Invite to Group DM", false, true, 8));
+            }
+            if chan.owner_id.is_some() && chan.owner_id == self.store.me_id() {
+                rows.push(row(None, "Edit Group Icon", false, true, DM_CHANGE_ICON));
+                if chan.icon.is_some() {
+                    rows.push(row(None, "Remove Icon", true, true, DM_REMOVE_ICON));
+                }
             }
             rows.push(Row::Sep);
             rows.push(mute_row);
@@ -2797,6 +2823,8 @@ impl Patina {
                 }
             }
             Some(8) => self.open_group_invite(id),
+            Some(DM_CHANGE_ICON) => self.change_group_icon(id),
+            Some(DM_REMOVE_ICON) => self.remove_group_icon(id),
             Some(4) if is_group => self.open_leave_group(id),
             Some(4) => {
                 let was_open = self.current_channel == Some(id) && !self.friends_open;

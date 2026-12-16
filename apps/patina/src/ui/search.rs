@@ -130,6 +130,23 @@ enum Row {
     User(User, Option<String>),
     Channel(String),
     Value(String),
+    /// A search made before (the box's history).
+    Recent(String),
+}
+
+/// How many past searches the box keeps.
+const HISTORY: usize = 5;
+
+/// `query` to the front of the search history (once, newest first, at
+/// most [`HISTORY`]).
+pub fn remember_search(history: &mut Vec<String>, query: &str) {
+    let query = query.trim();
+    if query.is_empty() {
+        return;
+    }
+    history.retain(|q| q != query);
+    history.insert(0, query.to_string());
+    history.truncate(HISTORY);
 }
 
 /// The list's state between frames.
@@ -273,6 +290,10 @@ impl Patina {
             } else {
                 rows.push(Row::Filter { filter: None, icon: Some("search-more"), title: "More filters", key: "", hint: "dates, author type, and more" });
             }
+            // An empty box: Discord's "History" under the filters.
+            if text.trim().is_empty() {
+                rows.extend(self.prefs.recent_searches.iter().cloned().map(Row::Recent));
+            }
             return rows;
         };
         match filter {
@@ -311,6 +332,23 @@ impl Patina {
                 let dates = days.into_iter().flatten().map(|d| d.format("%Y-%m-%d").to_string());
                 dates.filter(|d| d.starts_with(&q)).map(Row::Value).collect()
             }
+        }
+    }
+
+    /// Search the channel's server (or the DM) for the box's text, and keep
+    /// it in the history.
+    pub(super) fn run_search(&mut self, ch: Id) {
+        let query = self.search_input.trim().to_string();
+        remember_search(&mut self.prefs.recent_searches, &query);
+        self.save_prefs();
+        match self.search_query(ch, &query) {
+            Ok(filters) => {
+                self.search = Some((query.clone(), None));
+                let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id);
+                self.backend.send(crate::backend::Command::Search { guild, channel: ch, query, filters });
+            }
+            // A name or date it couldn't make out: said in the results panel.
+            Err(e) => self.search = Some((query, Some(Err(e)))),
         }
     }
 
@@ -389,6 +427,7 @@ impl Patina {
         let highlight = self.search_suggest.highlight;
         let mut clicked = None;
         let mut hovered = None;
+        let mut clear_history = false;
         let pos = pos2(bar.right() - 4.0 - LIST_W, bar.bottom() + 8.0);
         let area = egui::Area::new(egui::Id::new("search_suggest")).order(Order::Foreground).fixed_pos(pos).constrain(true).show(ctx, |ui| {
             egui::Frame::none()
@@ -408,6 +447,19 @@ impl Patina {
                         ui.add_space(2.0);
                     }
                     for (i, row) in rows.iter().enumerate() {
+                        if matches!(row, Row::Recent(_)) && !matches!(i.checked_sub(1).and_then(|j| rows.get(j)), Some(Row::Recent(_))) {
+                            // "History", with its clear button at the right.
+                            ui.add_space(8.0);
+                            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 23.0), Sense::hover());
+                            let font = FontId::new(12.0, egui::FontFamily::Name(crate::style::BOLD.into()));
+                            ui.painter().text(pos2(r.left() + 8.0, r.top() + 15.0), Align2::LEFT_CENTER, crate::i18n::tr("History"), font, t.text_muted);
+                            let x = Rect::from_center_size(pos2(r.right() - 12.0, r.top() + 15.0), vec2(20.0, 20.0));
+                            let xr = ui.interact(x, egui::Id::new("search_history_clear"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let c = if xr.hovered() { t.interactive_hover } else { t.interactive_normal };
+                            ui.painter().text(x.center(), Align2::CENTER_CENTER, crate::style::icon::CLOSE, crate::style::icon_font(12.0), c);
+                            clear_history = xr.on_hover_text(crate::i18n::tr("Clear History")).clicked();
+                            ui.add_space(2.0);
+                        }
                         let h = if matches!(row, Row::Filter { .. }) { FILTER_ROW_H } else { VALUE_ROW_H };
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -425,6 +477,12 @@ impl Patina {
                 });
         });
         self.search_suggest.rect = Some(area.response.rect);
+        if clear_history {
+            self.prefs.recent_searches.clear();
+            self.save_prefs();
+            ctx.memory_mut(|m| m.request_focus(box_id));
+            return;
+        }
         if hovered.is_some() && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
             self.search_suggest.highlight = hovered;
         }
@@ -432,6 +490,14 @@ impl Patina {
         let (before, filter, _) = current(&text);
         let key = filter.map_or("", |f| f.key());
         let new_text = match row {
+            // A past search: in the box and asked again, as Discord does.
+            Row::Recent(q) => {
+                self.search_input = q.clone();
+                self.search_suggest = SearchSuggest::default();
+                self.run_search(ch);
+                ctx.memory_mut(|m| m.surrender_focus(box_id));
+                return;
+            }
             Row::Filter { filter: None, .. } => {
                 self.search_suggest.more = true;
                 text.clone()
@@ -500,12 +566,26 @@ fn paint_row(ui: &egui::Ui, t: &crate::style::Theme, r: Rect, row: &Row) {
         Row::Value(v) => {
             p.text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, v, medium, t.text_normal);
         }
+        Row::Recent(q) => {
+            let icon_r = Rect::from_center_size(pos2(r.left() + 18.0, r.center().y), vec2(20.0, 20.0));
+            p.text(icon_r.center(), Align2::CENTER_CENTER, crate::style::icon::CLOCK, crate::style::icon_font(16.0), t.text_muted);
+            p.text(pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, q, medium, t.text_normal);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searches_are_remembered_newest_first() {
+        let mut h = Vec::new();
+        for q in ["a", "b", " a ", "", "c", "d", "e", "f"] {
+            remember_search(&mut h, q);
+        }
+        assert_eq!(h, vec!["f", "e", "d", "c", "a"]);
+    }
 
     #[test]
     fn filters_are_read_among_the_words() {

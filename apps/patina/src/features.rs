@@ -283,6 +283,28 @@ pub struct PendingUpload {
     pub is_image: bool,
     /// `bytes://` URI so egui can preview it.
     pub uri: String,
+    /// Discord's "Mark as spoiler" on the file's tile.
+    pub spoiler: bool,
+    /// Its description (alt text), from "Modify Attachment".
+    pub description: String,
+}
+
+impl PendingUpload {
+    /// The name it's sent under: Discord's `SPOILER_` before a spoiler's.
+    pub fn send_name(&self) -> String {
+        spoiler_name(&self.name, self.spoiler)
+    }
+}
+
+/// `name` as sent: with Discord's `SPOILER_` prefix when `spoiler` (once),
+/// and without it when not.
+pub fn spoiler_name(name: &str, spoiler: bool) -> String {
+    let bare = name.strip_prefix("SPOILER_").unwrap_or(name);
+    if spoiler {
+        format!("SPOILER_{bare}")
+    } else {
+        bare.to_string()
+    }
 }
 
 pub struct ProfilePopout {
@@ -580,6 +602,8 @@ pub struct LocalPrefs {
     pub experiments: Experiments,
     /// Sites whose links open without "Leaving Patina" (their subdomains too).
     pub trusted_domains: Vec<String>,
+    /// The search box's history (newest first), as Discord keeps it.
+    pub recent_searches: Vec<String>,
     /// Each forum's Sort & View choices, by channel id.
     pub forum_views: std::collections::HashMap<String, ForumView>,
     /// Forums whose "Get Started" checklist you dismissed.
@@ -710,6 +734,7 @@ impl Default for LocalPrefs {
             animate_stickers: 0,
             experiments: Experiments::default(),
             trusted_domains: Vec::new(),
+            recent_searches: Vec::new(),
             forum_views: Default::default(),
             forum_setup_hidden: Vec::new(),
         }
@@ -1126,8 +1151,16 @@ impl Patina {
     /// Turn `:name:` into `<:name:id>` (server emoji you may use in
     /// `channel`, its server first) or the Unicode emoji (`:smile:` → 😄),
     /// like Discord does when you send. A Nitro-locked emoji stays `:name:`
-    /// text. Text inside `code` is left alone.
+    /// text. Text inside `code` is left alone. With Discord's "convert
+    /// emoticons" on (its default), ":)" and the like become emoji too.
     pub fn expand_shortcodes(&self, text: &str, channel: Id) -> String {
+        let converted;
+        let text = if self.discord_setting("convert_emoticons", true) {
+            converted = crate::emoji::convert_emoticons(text);
+            converted.as_str()
+        } else {
+            text
+        };
         let rules = self.chat_emoji_rules(Some(channel));
         let mut guilds = self.store.guild_order.clone();
         if let Some(g) = rules.here {
@@ -1225,12 +1258,17 @@ impl Patina {
         }
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // (A file already named SPOILER_… starts marked as one.)
+        let spoiler = name.starts_with("SPOILER_");
+        let name = spoiler_name(&name, false);
         list.push(PendingUpload {
             uri: format!("bytes://upload/{n}/{name}"),
             is_image: is_image_name(&name),
             data,
             size,
             name,
+            spoiler,
+            description: String::new(),
         });
     }
 
@@ -1330,7 +1368,8 @@ impl Patina {
             };
             self.backend.send(Command::Send(message));
             if !f.note.trim().is_empty() {
-                let mut note = OutgoingMessage { channel_id: target, content: f.note.trim().to_string(), nonce: nonce(), ..Default::default() };
+                let content = self.resolve_mentions(&self.expand_shortcodes(f.note.trim(), target), target);
+                let mut note = OutgoingMessage { channel_id: target, content, nonce: nonce(), ..Default::default() };
                 if self.plugins.before_send(&mut note) {
                     self.backend.send(Command::Send(note));
                 }
@@ -1940,6 +1979,14 @@ impl Patina {
 mod tests {
     use super::merge_changed;
     use serde_json::json;
+
+    #[test]
+    fn spoilers_are_sent_with_discords_prefix_once() {
+        assert_eq!(super::spoiler_name("cat.png", true), "SPOILER_cat.png");
+        assert_eq!(super::spoiler_name("SPOILER_cat.png", true), "SPOILER_cat.png");
+        assert_eq!(super::spoiler_name("SPOILER_cat.png", false), "cat.png");
+        assert_eq!(super::spoiler_name("cat.png", false), "cat.png");
+    }
 
     #[test]
     fn typing_animation_keeps_keyboard_zoom() {

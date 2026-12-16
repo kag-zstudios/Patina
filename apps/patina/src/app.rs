@@ -1784,6 +1784,19 @@ impl Patina {
                     self.toast(crate::i18n::trf("Couldn't load messages: {e}", &[("e", &e)]), true);
                 }
             },
+            Event::MessagesAround { channel, around, result } => match result {
+                Ok(msgs) => {
+                    self.request_unknown_members(channel, &msgs);
+                    self.store.add_around(channel, msgs);
+                    self.jump_to_message(channel, around, 1);
+                }
+                Err(e) => {
+                    if let Some(cm) = self.store.messages.get_mut(&channel) {
+                        cm.loading = false;
+                    }
+                    self.toast(crate::i18n::trf("Couldn't load messages: {e}", &[("e", &e)]), true);
+                }
+            },
             Event::MessagesAfter { channel, after, result } => match result {
                 Ok(msgs) => {
                     self.request_unknown_members(channel, &msgs);
@@ -1988,7 +2001,16 @@ impl Patina {
                                 self.store.joined_threads.insert(post);
                             }
                             ForumPostKind::Followed(false) => {
-                                self.store.joined_threads.remove(&post);
+                                self.store.leave_thread(post);
+                            }
+                            // (The gateway's THREAD_MEMBER_UPDATE echoes these too.)
+                            ForumPostKind::Notify(flags) => {
+                                self.store.thread_notify.entry(post).or_default().flags = *flags;
+                            }
+                            ForumPostKind::Mute(mute) => {
+                                let n = self.store.thread_notify.entry(post).or_default();
+                                n.muted = mute.is_some();
+                                n.mute_end = mute.filter(|s| *s > 0).map(|s| (chrono::Utc::now() + chrono::Duration::seconds(s)).to_rfc3339());
                             }
                             _ => {}
                         }
@@ -2342,7 +2364,7 @@ impl Patina {
             // Your own membership of a thread (joined, or its settings changed).
             "THREAD_MEMBER_UPDATE" => {
                 if let Some(id) = Id::from_value(&d["id"]) {
-                    self.store.joined_threads.insert(id);
+                    self.store.join_thread(id, &d);
                 }
             }
             // Something was pinned or unpinned there: the open popout reloads
@@ -3606,13 +3628,16 @@ impl Patina {
         if self.unread_marker.contains_key(&ch) {
             return;
         }
+        // A forum has no messages: looking at it reads its newest post (which
+        // clears its "N NEW" in the channel list, as in Discord).
+        let forum = self.store.channels.get(&ch).is_some_and(|c| discord::model::channel_kind::is_forum(c.kind));
         // (Nor far up its history, JumpToTop's: the newest isn't even loaded.)
-        if !self.store.messages.get(&ch).is_some_and(|cm| cm.loaded && !cm.newer) {
+        if !forum && !self.store.messages.get(&ch).is_some_and(|cm| cm.loaded && !cm.newer) {
             return;
         }
         // Scrolled up reading history: Discord marks it read only once you're
         // back at the bottom (the new-messages bar stays meanwhile).
-        if ctx.data(|d| d.get_temp::<bool>(egui::Id::new(("chat_at_bottom", ch.0)))) == Some(false) {
+        if !forum && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(("chat_at_bottom", ch.0)))) == Some(false) {
             return;
         }
         // Throttled, but never dropped: with the window idle nothing else
@@ -3711,8 +3736,9 @@ impl Patina {
         }
     }
 
-    /// Scroll to `msg` and flash it (a reply's original, "View Poll"). If it's
-    /// older than what's loaded, load earlier pages until it is (up to 10).
+    /// Scroll to `msg` and flash it (a reply's original, "View Poll"). If it
+    /// isn't loaded, the page around it loads first (`attempt` 0; 1 once it
+    /// has).
     pub fn jump_to_message(&mut self, channel: Id, msg: Id, attempt: u8) {
         let Some(cm) = self.store.messages.get(&channel) else { return };
         if cm.list.iter().any(|m| m.id == msg) {
@@ -3727,16 +3753,16 @@ impl Patina {
             self.pending_jump = Some((channel, msg, attempt));
             return;
         }
-        // Newer than the history shown (JumpToTop's): back to the present first.
-        if cm.newer && cm.list.last().is_some_and(|last| msg.0 > last.id.0) {
-            self.back_to_present(channel);
-            self.pending_jump = Some((channel, msg, attempt));
-            return;
-        }
-        let older = cm.list.first().is_some_and(|first| msg.0 < first.id.0);
-        if older && cm.has_more && attempt < 10 {
-            self.pending_jump = Some((channel, msg, attempt + 1));
-            self.load_older(channel);
+        // Not loaded: the page around it, in one request, as Discord does
+        // (paging back to it took ages, and gave up a few hundred messages
+        // up). Once that page is in and it isn't there, it's gone.
+        if attempt == 0 {
+            self.pending_jump = None;
+            if let Some(cm) = self.store.messages.get_mut(&channel) {
+                cm.loading = true;
+                cm.error = None;
+            }
+            self.backend.send(Command::FetchMessagesAround { channel, around: msg });
         } else {
             self.pending_jump = None;
             self.toast(crate::i18n::tr("Couldn't find that message (it may have been deleted)."), false);
@@ -3826,13 +3852,15 @@ impl Patina {
             self.toast(crate::i18n::tr("A plugin blocked this message."), false);
             return;
         }
-        out.uploads = self
+        // (A file marked as a spoiler goes as Discord's SPOILER_<name>; its
+        // description is the alt text.)
+        (out.uploads, out.descriptions) = self
             .uploads
             .remove(&channel)
             .unwrap_or_default()
             .into_iter()
-            .map(|u| discord::model::Upload { filename: u.name, data: u.data })
-            .collect();
+            .map(|u| (discord::model::Upload { filename: u.send_name(), data: u.data }, Some(u.description).filter(|d| !d.trim().is_empty())))
+            .unzip();
         // The StickerPaste plugin: the stickers picked into the message box.
         let stickers = self.draft_stickers.remove(&channel).filter(|_| self.plugins.enabled(plugins::plugins::sticker_paste::ID).is_some()).unwrap_or_default();
         out.sticker_ids = stickers.iter().map(|s| s.0.to_string()).collect();
@@ -4100,6 +4128,8 @@ impl Patina {
             }
             return;
         }
+        // (Like a new message: :name: and emoticons become emoji, @names mentions.)
+        e.text = self.resolve_mentions(&self.expand_shortcodes(&e.text, e.channel), e.channel);
         if let Some(linked) = self.fake_nitro_emojis(e.channel, &e.text) {
             self.fake_nitro_embed_notice(e.channel);
             e.text = linked;
@@ -4398,7 +4428,18 @@ impl Patina {
         let body = self.readable_mentions(guild, channel, text);
         let body = if body.trim().is_empty() { crate::i18n::tr("Sent an attachment").to_string() } else { body };
         self.notified = Some((guild, channel));
-        crate::tray::notify(&title, &body);
+        // The sender's avatar on it, as Discord's (when its picture is loaded).
+        let avatar = self
+            .store
+            .users
+            .get(&author)
+            .or_else(|| self.store.messages.get(&channel).and_then(|cm| cm.list.iter().rev().map(|m| &m.author).find(|u| u.id == author)))
+            .map(|u| u.avatar_or_default(80));
+        let picture = avatar.and_then(|url| match self.ctx.try_load_bytes(&url) {
+            Ok(egui::load::BytesPoll::Ready { bytes, .. }) => Some(bytes),
+            _ => None,
+        });
+        crate::tray::notify_with_picture(&title, &body, picture.as_deref());
         // Discord flashes the taskbar button along with the notification
         // ("Enable Taskbar Flashing"); not while Patina is the window in use.
         if self.prefs.taskbar_flashing && !self.ctx.input(|i| i.focused) {

@@ -42,6 +42,44 @@ pub struct GroupInvite {
     opened: u64,
 }
 
+/// API tags of the owner's changes.
+const REMOVE_TAG: &str = "group-dm-remove";
+const OWNER_TAG: &str = "group-dm-owner";
+const ICON_TAG: &str = "group-dm-icon";
+
+/// The member list's right-click menu while it's open (context memory).
+#[derive(Clone, Copy)]
+struct MemberMenu {
+    channel: Id,
+    user: Id,
+    at: egui::Pos2,
+    opened: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemberAct {
+    Profile,
+    Remove,
+    MakeOwner,
+    CopyId,
+}
+
+fn member_menu_id() -> egui::Id {
+    egui::Id::new("group_member_menu_state")
+}
+
+/// The group and person "Make Group Owner" is asking about.
+fn transfer_id() -> egui::Id {
+    egui::Id::new("group_transfer_owner_state")
+}
+
+/// What the group's owner may do to `target` (Remove From Group, Make
+/// Group Owner): only the owner, and not to themselves.
+fn owner_actions(me: Option<Id>, owner: Option<Id>, target: Id) -> (bool, bool) {
+    let mine = me.is_some() && owner == me && me != Some(target);
+    (mine, mine)
+}
+
 fn add_tag(user: Id) -> String {
     format!("group-dm-add:{user}")
 }
@@ -69,6 +107,7 @@ impl Patina {
         let owner = self.store.channels.get(&ch).and_then(|c| c.owner_id);
         let me = self.store.me_id();
         let mut open: Option<(User, egui::Pos2)> = None;
+        let mut menu: Option<(Id, egui::Pos2)> = None;
         let mut invite = false;
         ScrollArea::vertical().id_salt(("group_members", ch.0)).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -138,6 +177,9 @@ impl Patina {
                 if resp.clicked() {
                     open = Some((user.clone(), rect.left_top()));
                 }
+                if resp.secondary_clicked() {
+                    menu = Some((user.id, resp.interact_pointer_pos().unwrap_or(rect.left_bottom())));
+                }
             }
             // Discord: 16 px under the list, 16 px in from the left, 8 from
             // the right: a 40 px button with the icon before its label.
@@ -162,6 +204,12 @@ impl Patina {
         if invite {
             self.open_group_invite(ch);
         }
+        if let Some((user, at)) = menu {
+            let frame = self.ctx.cumulative_pass_nr();
+            self.ctx.data_mut(|d| d.insert_temp(member_menu_id(), MemberMenu { channel: ch, user, at, opened: frame }));
+        }
+        self.group_member_menu_ui(ch);
+        self.transfer_owner_ui(ch);
     }
 
     /// The header's "Invite to Group DM" / "Add Friends to DM" button.
@@ -485,6 +533,122 @@ impl Patina {
         }
     }
 
+    /// The answers to the owner's changes (remove, new owner, icon): a toast
+    /// when Discord refused one.
+    pub fn group_dm_results(&mut self) {
+        for (tag, what) in [(REMOVE_TAG, "Couldn't remove them from the group: {e}"), (OWNER_TAG, "Couldn't transfer ownership: {e}"), (ICON_TAG, "Couldn't change the icon: {e}")] {
+            if let Some(Err(e)) = self.api_take(tag) {
+                self.toast(crate::i18n::trf(what, &[("e", &e)]), true);
+            }
+        }
+    }
+
+    /// "Change Icon": a picture for the group (`PATCH /channels/{id}`).
+    pub fn change_group_icon(&mut self, channel: Id) {
+        let exts = super::server_settings::IMAGE_EXTS;
+        let Some(path) = rfd::FileDialog::new().set_title(crate::i18n::tr("Edit Group Icon")).add_filter(crate::i18n::tr("Images"), &exts).pick_file() else { return };
+        match super::server_settings::prepare_image(&path, 1024, 8 << 20) {
+            Ok(img) => self.api(ICON_TAG, reqwest::Method::PATCH, format!("/channels/{channel}"), Some(json!({ "icon": img.data_uri }))),
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// "Remove Icon": back to Discord's default group picture.
+    pub fn remove_group_icon(&mut self, channel: Id) {
+        self.api(ICON_TAG, reqwest::Method::PATCH, format!("/channels/{channel}"), Some(json!({ "icon": null })));
+    }
+
+    /// The member list's right-click menu, while open: the person's
+    /// profile, and for the group's owner "Remove From Group" and "Make
+    /// Group Owner"; then "Copy User ID".
+    fn group_member_menu_ui(&mut self, ch: Id) {
+        use super::guild_menu::{draw_menu, item, Row};
+        let ctx = self.ctx.clone();
+        let Some(m) = ctx.data(|d| d.get_temp::<MemberMenu>(member_menu_id())).filter(|m| m.channel == ch) else { return };
+        let Some(user) = self.group_members(ch).into_iter().find(|u| u.id == m.user) else {
+            ctx.data_mut(|d| d.remove::<MemberMenu>(member_menu_id()));
+            return;
+        };
+        let owner = self.store.channels.get(&ch).and_then(|c| c.owner_id);
+        let (remove, transfer) = owner_actions(self.store.me_id(), owner, user.id);
+        let mut rows = vec![item(None, crate::i18n::tr("Profile"), MemberAct::Profile)];
+        if remove || transfer {
+            rows.push(Row::Sep);
+        }
+        if remove {
+            rows.push(Row::Item { glyph: None, label: crate::i18n::tr("Remove From Group").into(), sub: None, act: MemberAct::Remove, danger: true, enabled: true });
+        }
+        if transfer {
+            rows.push(Row::Item { glyph: None, label: crate::i18n::tr("Make Group Owner").into(), sub: None, act: MemberAct::MakeOwner, danger: true, enabled: true });
+        }
+        rows.push(Row::Sep);
+        rows.push(item(Some(icon::ID), crate::i18n::tr("Copy User ID"), MemberAct::CopyId));
+        let mut pick = None;
+        let mut rects = Vec::new();
+        draw_menu(&ctx, &self.theme.clone(), egui::Id::new("group_member_menu"), m.at, &rows, 0, &mut pick, &mut rects);
+        let now = ctx.cumulative_pass_nr();
+        let outside = now > m.opened + 1 && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rects.iter().any(|r: &Rect| r.contains(p))));
+        if pick.is_some() || outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            ctx.data_mut(|d| d.remove::<MemberMenu>(member_menu_id()));
+        }
+        match pick {
+            Some(MemberAct::Profile) => self.open_profile(user, None, m.at),
+            Some(MemberAct::Remove) => self.api(REMOVE_TAG, reqwest::Method::DELETE, format!("/channels/{ch}/recipients/{}", user.id), None),
+            Some(MemberAct::MakeOwner) => ctx.data_mut(|d| d.insert_temp(transfer_id(), (ch, user.id))),
+            Some(MemberAct::CopyId) => {
+                ctx.copy_text(user.id.to_string());
+                self.toast(crate::i18n::tr("User ID copied."), false);
+            }
+            None => {}
+        }
+    }
+
+    /// Discord's question before "Make Group Owner".
+    fn transfer_owner_ui(&mut self, ch: Id) {
+        let ctx = self.ctx.clone();
+        let Some((channel, user)) = ctx.data(|d| d.get_temp::<(Id, Id)>(transfer_id())).filter(|(c, _)| *c == ch) else { return };
+        let name = self.store.nick_in(None, Some(ch), user).or_else(|| self.group_members(ch).into_iter().find(|u| u.id == user).map(|u| u.display_name().to_string())).unwrap_or_default();
+        let t = self.theme.clone();
+        let (mut yes, mut no) = (false, false);
+        let open = super::compose_tools::modal(&ctx, &t, "group_transfer_owner", "Transfer Group Ownership", LEAVE_W - 32.0, true, |ui| {
+            let text = crate::i18n::trf("Transfer ownership of this group to {username}?", &[("username", &name)]);
+            ui.label(egui::RichText::new(text).size(16.0).color(t.header_secondary));
+            ui.add_space(24.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for (label, danger) in [("Confirm", true), ("Cancel", false)] {
+                        let text = crate::i18n::tr(label);
+                        let w = ui.painter().layout_no_wrap(text.to_string(), medium(14.0), Color32::WHITE).size().x + 32.0;
+                        let (r, resp) = ui.allocate_exact_size(vec2(w.max(96.0), 38.0), Sense::click());
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        let fill = match (danger, resp.hovered()) {
+                            (true, false) => CRITICAL,
+                            (true, true) => CRITICAL_HOVER,
+                            (false, false) => overlay(0.12),
+                            (false, true) => t.controls.hover,
+                        };
+                        ui.painter().rect_filled(r, 8.0, fill);
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, text, medium(14.0), if danger { Color32::WHITE } else { t.header_primary });
+                        if resp.clicked() {
+                            if danger {
+                                yes = true;
+                            } else {
+                                no = true;
+                            }
+                        }
+                    }
+                });
+            });
+        });
+        if yes {
+            self.api(OWNER_TAG, reqwest::Method::PATCH, format!("/channels/{channel}"), Some(json!({ "owner": user.to_string() })));
+        }
+        if yes || no || !open {
+            ctx.data_mut(|d| d.remove::<(Id, Id)>(transfer_id()));
+        }
+    }
+
     /// Open the "Leave '<group>'" confirmation dialog for a group DM.
     pub fn open_leave_group(&mut self, channel: Id) {
         if self.store.channels.get(&channel).is_some_and(|c| c.kind == channel_kind::GROUP_DM) {
@@ -589,6 +753,15 @@ impl Patina {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_owner_manages_the_others() {
+        let (me, them) = (Id(1), Id(2));
+        assert_eq!(owner_actions(Some(me), Some(me), them), (true, true));
+        assert_eq!(owner_actions(Some(me), Some(me), me), (false, false));
+        assert_eq!(owner_actions(Some(me), Some(them), them), (false, false));
+        assert_eq!(owner_actions(None, None, them), (false, false));
+    }
 
     #[test]
     fn leave_title_quotes_group_name() {

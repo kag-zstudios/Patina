@@ -320,9 +320,90 @@ pub fn twemoji_png(seq: &str) -> String {
     format!("{TWEMOJI_BASE}/{}.png", code.join("-"))
 }
 
+// ---- emoticons ----------------------------------------------------------------
+
+/// Discord's emoticons and the emoji each becomes (its EMOJI_SHORTCUT list,
+/// web client).
+const EMOTICONS: &[(&str, &str)] = &[
+    (">:(", "angry"), (">:-(", "angry"), (">=(", "angry"), (">=-(", "angry"),
+    (":\")", "blush"), (":-\")", "blush"), ("=\")", "blush"), ("=-\")", "blush"),
+    ("</3", "broken_heart"), ("<\\3", "broken_heart"),
+    (":-\\", "confused"), (":-/", "confused"), ("=-\\", "confused"), ("=-/", "confused"),
+    (":'(", "cry"), (":'-(", "cry"), (":,(", "cry"), (":,-(", "cry"), ("='(", "cry"), ("='-(", "cry"), ("=,(", "cry"), ("=,-(", "cry"),
+    (":(", "slight_frown"), (":-(", "slight_frown"), ("=(", "slight_frown"), ("=-(", "slight_frown"),
+    ("<3", "heart"), ("\u{2661}", "heart"),
+    ("]:(", "imp"), ("]:-(", "imp"), ("]=(", "imp"), ("]=-(", "imp"),
+    ("o:)", "innocent"), ("O:)", "innocent"), ("o:-)", "innocent"), ("O:-)", "innocent"), ("0:)", "innocent"), ("0:-)", "innocent"),
+    ("o=)", "innocent"), ("O=)", "innocent"), ("o=-)", "innocent"), ("O=-)", "innocent"), ("0=)", "innocent"), ("0=-)", "innocent"),
+    (":'D", "joy"), (":'-D", "joy"), (":,D", "joy"), (":,-D", "joy"), ("='D", "joy"), ("='-D", "joy"), ("=,D", "joy"), ("=,-D", "joy"),
+    (":*", "kissing"), (":-*", "kissing"), ("=*", "kissing"), ("=-*", "kissing"),
+    ("x-)", "laughing"), ("X-)", "laughing"),
+    (":|", "neutral_face"), (":-|", "neutral_face"), ("=|", "neutral_face"), ("=-|", "neutral_face"),
+    (":o", "open_mouth"), (":-o", "open_mouth"), (":O", "open_mouth"), (":-O", "open_mouth"), ("=o", "open_mouth"), ("=-o", "open_mouth"), ("=O", "open_mouth"), ("=-O", "open_mouth"),
+    (":@", "rage"), (":-@", "rage"), ("=@", "rage"), ("=-@", "rage"),
+    (":D", "smile"), (":-D", "smile"), ("=D", "smile"), ("=-D", "smile"),
+    (":')", "smiling_face_with_tear"), (":'-)", "smiling_face_with_tear"), (":,)", "smiling_face_with_tear"), (":,-)", "smiling_face_with_tear"),
+    ("=')", "smiling_face_with_tear"), ("='-)", "smiling_face_with_tear"), ("=,)", "smiling_face_with_tear"), ("=,-)", "smiling_face_with_tear"),
+    (":)", "slight_smile"), (":-)", "slight_smile"), ("=)", "slight_smile"), ("=-)", "slight_smile"),
+    ("]:)", "smiling_imp"), ("]:-)", "smiling_imp"), ("]=)", "smiling_imp"), ("]=-)", "smiling_imp"),
+    (":,'(", "sob"), (":,'-(", "sob"), (";(", "sob"), (";-(", "sob"), ("=,'(", "sob"), ("=,'-(", "sob"),
+    (":P", "stuck_out_tongue"), (":-P", "stuck_out_tongue"), ("=P", "stuck_out_tongue"), ("=-P", "stuck_out_tongue"),
+    ("8-)", "sunglasses"), ("B-)", "sunglasses"),
+    (",:(", "sweat"), (",:-(", "sweat"), (",=(", "sweat"), (",=-(", "sweat"),
+    (",:)", "sweat_smile"), (",:-)", "sweat_smile"), (",=)", "sweat_smile"), (",=-)", "sweat_smile"),
+    (":s", "unamused"), (":-S", "unamused"), (":z", "unamused"), (":-Z", "unamused"), (":$", "unamused"), (":-$", "unamused"),
+    ("=s", "unamused"), ("=-S", "unamused"), ("=z", "unamused"), ("=-Z", "unamused"), ("=$", "unamused"), ("=-$", "unamused"),
+    (";)", "wink"), (";-)", "wink"),
+];
+
+/// The emoji an emoticon stands for (":)" → 🙂), Discord's list.
+pub fn from_emoticon(text: &str) -> Option<String> {
+    let name = EMOTICONS.iter().find(|(e, _)| *e == text)?.1;
+    by_any_name(name).map(str::to_string).or_else(|| from_shortcode(name))
+}
+
+/// Discord's "Automatically convert emoticons": each emoticon standing on
+/// its own (spaces or the text's ends around it) becomes its emoji, as the
+/// message goes. Text inside `code` is left alone.
+pub fn convert_emoticons(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_code = false;
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String, in_code: bool| {
+        match (!in_code).then(|| from_emoticon(word)).flatten() {
+            Some(e) => out.push_str(&in_chosen_tone(&e)),
+            None => out.push_str(word),
+        }
+        word.clear();
+    };
+    for c in text.chars() {
+        if c.is_whitespace() || c == '`' {
+            flush(&mut word, &mut out, in_code);
+            if c == '`' {
+                in_code = !in_code;
+            }
+            out.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    flush(&mut word, &mut out, in_code);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emoticons_turn_into_emoji_like_discord() {
+        assert_eq!(convert_emoticons(":) salut ;) <3"), "🙂 salut 😉 ❤️");
+        assert_eq!(convert_emoticons("a:)b :)) `:)` http://x"), "a:)b :)) `:)` http://x");
+        assert_eq!(convert_emoticons("ok :D\n:("), "ok 😄\n🙁");
+        for (e, name) in EMOTICONS {
+            assert!(from_emoticon(e).is_some(), "{e} → :{name}: has no emoji");
+        }
+    }
 
     fn first(s: &str) -> Option<String> {
         let chars: Vec<char> = s.chars().collect();
